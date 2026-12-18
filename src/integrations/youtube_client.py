@@ -44,9 +44,14 @@ def parse_iso8601_duration(raw: Optional[str]) -> int:
 class YouTubeAPIError(RuntimeError):
     """Raised when a YouTube Data API v3 call fails."""
 
+    api_name = "YouTube Data API v3"
+    endpoint = "https://www.googleapis.com/youtube/v3"
+
 
 class YouTubeQuotaExceededError(YouTubeAPIError):
     """Raised when daily YouTube API usage would breach the 9,000-unit Quota Guard."""
+
+    status_code = 403
 
 
 class YouTubeClient:

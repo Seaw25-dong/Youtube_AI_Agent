@@ -59,6 +59,7 @@ class AgentBackgroundScheduler:
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+            misfire_grace_time=900,
         )
         self._scheduler.add_job(
             self.periodic_channel_sync,
@@ -67,6 +68,7 @@ class AgentBackgroundScheduler:
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+            misfire_grace_time=3600,
         )
         self._scheduler.add_job(
             self.cleanup_stale_scratch_dirs,
@@ -75,6 +77,7 @@ class AgentBackgroundScheduler:
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+            misfire_grace_time=3600,
         )
         self._scheduler.start()
         self._started = True

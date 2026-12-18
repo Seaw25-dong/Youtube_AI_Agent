@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional, TypedDict
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 
+from src.api_diagnostics import capture_api_exception
 from src.config import Settings, get_settings
 from src.db import Database, get_db
 from src.integrations.llm_client import LLMClient
@@ -314,78 +315,113 @@ class VideoPipeline:
 
         async def node_storyboard(state: PipelineGraphState) -> dict[str, Any]:
             await self._notify(on_progress, 0)
-            sb = await self._stage1_storyboard(
-                channel_id=state["channel_id"],
-                topic=state["topic"],
-                video_format=state["video_format"],
-                notes=state.get("notes"),
-                revision_feedback=state.get("revision_feedback"),
-            )
-            sb_path = Path(state["job_dir"]) / "storyboard.json"
-            sb_path.write_text(
-                json.dumps(sb, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            return {"storyboard": sb, "storyboard_path": str(sb_path)}
+            try:
+                sb = await self._stage1_storyboard(
+                    channel_id=state["channel_id"],
+                    topic=state["topic"],
+                    video_format=state["video_format"],
+                    notes=state.get("notes"),
+                    revision_feedback=state.get("revision_feedback"),
+                )
+                sb_path = Path(state["job_dir"]) / "storyboard.json"
+                sb_path.write_text(
+                    json.dumps(sb, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                return {"storyboard": sb, "storyboard_path": str(sb_path)}
+            except Exception as exc:
+                raise capture_api_exception(
+                    exc,
+                    stage="STAGE 1: LLM STORYBOARD",
+                    default_api_name=f"{self.settings.llm_provider.upper()} LLM",
+                ) from exc
 
         async def node_tts_subtitles(state: PipelineGraphState) -> dict[str, Any]:
             await self._notify(on_progress, 1)
-            sub_path = Path(state["job_dir"]) / "subtitles.srt"
-            vo_path, durs = await self._stage2_tts_and_subtitles(
-                storyboard=state["storyboard"],
-                video_format=state["video_format"],
-                work_dir=Path(state["work_dir"]),
-                subtitles_path=sub_path,
-            )
-            return {
-                "subtitles_path": str(sub_path),
-                "voiceover_path": str(vo_path),
-                "scene_durations": durs,
-                "storyboard": state["storyboard"],
-            }
+            try:
+                sub_path = Path(state["job_dir"]) / "subtitles.srt"
+                vo_path, durs = await self._stage2_tts_and_subtitles(
+                    storyboard=state["storyboard"],
+                    video_format=state["video_format"],
+                    work_dir=Path(state["work_dir"]),
+                    subtitles_path=sub_path,
+                )
+                return {
+                    "subtitles_path": str(sub_path),
+                    "voiceover_path": str(vo_path),
+                    "scene_durations": durs,
+                    "storyboard": state["storyboard"],
+                }
+            except Exception as exc:
+                raise capture_api_exception(
+                    exc,
+                    stage="STAGE 2: EDGE-TTS & SUBTITLES",
+                    default_api_name="Edge-TTS / FFmpeg Audio",
+                ) from exc
 
         async def node_stock_sourcing(state: PipelineGraphState) -> dict[str, Any]:
             await self._notify(on_progress, 2)
-            clips, summary = await self._stage3_source_visuals(
-                scenes=state["storyboard"]["scenes"],
-                scene_durations=state["scene_durations"],
-                video_format=state["video_format"],
-                work_dir=Path(state["work_dir"]),
-            )
-            return {
-                "scene_clips": [str(c) for c in clips],
-                "stock_summary": summary,
-            }
+            try:
+                clips, summary = await self._stage3_source_visuals(
+                    scenes=state["storyboard"]["scenes"],
+                    scene_durations=state["scene_durations"],
+                    video_format=state["video_format"],
+                    work_dir=Path(state["work_dir"]),
+                )
+                return {
+                    "scene_clips": [str(c) for c in clips],
+                    "stock_summary": summary,
+                }
+            except Exception as exc:
+                raise capture_api_exception(
+                    exc,
+                    stage="STAGE 3: STOCK SOURCING",
+                    default_api_name=f"{self.settings.stock_provider.upper()} Stock / Ken Burns",
+                ) from exc
 
         async def node_ffmpeg_render(state: PipelineGraphState) -> dict[str, Any]:
             await self._notify(on_progress, 3)
-            j_dir = Path(state["job_dir"])
-            w_dir = Path(state["work_dir"])
-            v_path = j_dir / "output.mp4"
-            t_path = j_dir / "thumbnail.jpg"
-            d_path = await self._stage4_compose_ffmpeg(
-                scene_clips=[Path(p) for p in state["scene_clips"]],
-                voiceover_path=Path(state["voiceover_path"]),
-                subtitles_path=Path(state["subtitles_path"]),
-                output_video_path=v_path,
-                thumbnail_path=t_path,
-                video_format=state["video_format"],
-                job_dir=j_dir,
-                work_dir=w_dir,
-            )
-            return {
-                "video_path": str(v_path),
-                "discord_video_path": str(d_path),
-                "thumbnail_path": str(t_path),
-            }
+            try:
+                j_dir = Path(state["job_dir"])
+                w_dir = Path(state["work_dir"])
+                v_path = j_dir / "output.mp4"
+                t_path = j_dir / "thumbnail.jpg"
+                d_path = await self._stage4_compose_ffmpeg(
+                    scene_clips=[Path(p) for p in state["scene_clips"]],
+                    voiceover_path=Path(state["voiceover_path"]),
+                    subtitles_path=Path(state["subtitles_path"]),
+                    output_video_path=v_path,
+                    thumbnail_path=t_path,
+                    video_format=state["video_format"],
+                    job_dir=j_dir,
+                    work_dir=w_dir,
+                )
+                return {
+                    "video_path": str(v_path),
+                    "discord_video_path": str(d_path),
+                    "thumbnail_path": str(t_path),
+                }
+            except Exception as exc:
+                raise capture_api_exception(
+                    exc,
+                    stage="STAGE 4: FFMPEG RENDER",
+                    default_api_name="FFmpeg Media Composer",
+                ) from exc
 
         async def node_auto_qa(state: PipelineGraphState) -> dict[str, Any]:
             await self._notify(on_progress, 4)
-            qa = await self._stage5_auto_qa(
-                video_path=Path(state["video_path"]),
-                video_format=state["video_format"],
-            )
-            return {"qa_report": qa}
+            try:
+                qa = await self._stage5_auto_qa(
+                    video_path=Path(state["video_path"]),
+                    video_format=state["video_format"],
+                )
+                return {"qa_report": qa}
+            except Exception as exc:
+                raise capture_api_exception(
+                    exc,
+                    stage="STAGE 5: AUTO QA",
+                    default_api_name="FFprobe / EBU R128 Auto QA",
+                ) from exc
 
         builder = StateGraph(PipelineGraphState)
         builder.add_node("storyboard", node_storyboard)
@@ -456,15 +492,15 @@ class VideoPipeline:
         notes: Optional[str],
         revision_feedback: Optional[str],
     ) -> dict[str, Any]:
-        existing_titles = await self.db.list_recent_video_titles(channel_id, limit=25)
+        existing_titles = await self.db.list_recent_video_titles(channel_id, limit=35)
         if not existing_titles:
             try:
                 yt = YouTubeClient(
                     channel_id=channel_id, settings=self.settings, db=self.db
                 )
-                await yt.sync_recent_videos_to_db(max_results=12)
+                await yt.sync_recent_videos_to_db(max_results=30)
                 existing_titles = await self.db.list_recent_video_titles(
-                    channel_id, limit=25
+                    channel_id, limit=35
                 )
             except Exception as exc:
                 logger.debug("Initial video title sync skipped: %s", exc)
@@ -490,7 +526,7 @@ class VideoPipeline:
             )
 
         exclude_block = (
-            "\n".join(f"- {t}" for t in existing_titles[:20])
+            "\n".join(f"- {t}" for t in existing_titles[:30])
             if existing_titles
             else "(None)"
         )

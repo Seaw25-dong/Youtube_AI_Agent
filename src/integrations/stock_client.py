@@ -34,6 +34,21 @@ _PEXELS_ORIENTATION_MAP: dict[str, str] = {
 class StockClientError(RuntimeError):
     """Raised when Stock Video API configuration or requests fail."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        raw_payload: Optional[str] = None,
+        api_name: str = "Stock Video API",
+        endpoint: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.raw_payload = raw_payload
+        self.api_name = api_name
+        self.endpoint = endpoint
+
 
 class StockClient:
     """Async stock video client (Pixabay / Pexels) optimized for mobile Termux."""
@@ -207,10 +222,18 @@ class StockClient:
                     body_snippet = resp.text[:200]
                     if "Just a moment..." in body_snippet or "cf-chl" in resp.text[:1000]:
                         raise StockClientError(
-                            f"Pixabay API HTTP {resp.status_code}: Blocked by Cloudflare anti-bot challenge on current IP/network."
+                            f"Pixabay API HTTP {resp.status_code}: Blocked by Cloudflare anti-bot challenge on current IP/network.",
+                            status_code=resp.status_code,
+                            raw_payload='{"error": "Cloudflare HTTP 429 anti-bot challenge on pixabay.com"}',
+                            api_name="Pixabay Video API",
+                            endpoint=PIXABAY_VIDEOS_SEARCH_URL,
                         )
                     raise StockClientError(
-                        f"Pixabay API HTTP {resp.status_code}: {body_snippet}"
+                        f"Pixabay API HTTP {resp.status_code}: {body_snippet}",
+                        status_code=resp.status_code,
+                        raw_payload=resp.text[:1000],
+                        api_name="Pixabay Video API",
+                        endpoint=PIXABAY_VIDEOS_SEARCH_URL,
                     )
                 payload = resp.json()
         except StockClientError:
@@ -281,7 +304,11 @@ class StockClient:
                 )
                 if resp.status_code >= 400:
                     raise StockClientError(
-                        f"Pexels API HTTP {resp.status_code}: {resp.text[:200]}"
+                        f"Pexels API HTTP {resp.status_code}: {resp.text[:200]}",
+                        status_code=resp.status_code,
+                        raw_payload=resp.text[:1000],
+                        api_name="Pexels Video API",
+                        endpoint=PEXELS_VIDEOS_SEARCH_URL,
                     )
                 payload = resp.json()
         except StockClientError:

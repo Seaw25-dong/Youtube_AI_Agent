@@ -206,3 +206,6 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached global Settings instance."""
     return Settings()
+
+
+settings = get_settings()

@@ -952,3 +952,10 @@ def get_db() -> Database:
 async def init_db() -> None:
     """Initialize default SQLite database schema."""
     await get_db().init_db()
+
+
+@asynccontextmanager
+async def get_db_connection() -> AsyncIterator[aiosqlite.Connection]:
+    """Convenience async context manager yielding a WAL-configured SQLite connection."""
+    async with get_db().connect() as conn:
+        yield conn

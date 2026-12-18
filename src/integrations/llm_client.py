@@ -20,6 +20,21 @@ logger = logging.getLogger(__name__)
 class LLMClientError(RuntimeError):
     """Raised when LLM configuration is missing or generation fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        raw_payload: Optional[str] = None,
+        api_name: str = "LLM API",
+        endpoint: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.raw_payload = raw_payload
+        self.api_name = api_name
+        self.endpoint = endpoint
+
 
 class LLMClient:
     """Unified async text/JSON generator over Google Gemini and OpenAI."""
@@ -120,8 +135,21 @@ class LLMClient:
         except LLMClientError:
             raise
         except Exception as exc:
+            code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+            raw_body = getattr(exc, "details", None) or getattr(exc, "body", None)
+            endpoint = (
+                f"generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+                if self.provider == "gemini"
+                else "api.openai.com/v1/chat/completions"
+            )
             raise LLMClientError(
-                f"{self.provider.upper()} request failed ({self.model}): {exc}"
+                f"{self.provider.upper()} request failed ({self.model}): {exc}",
+                status_code=int(code) if isinstance(code, int) else None,
+                raw_payload=json.dumps(raw_body, ensure_ascii=False)
+                if isinstance(raw_body, (dict, list))
+                else (str(raw_body) if raw_body else str(exc)),
+                api_name=f"{self.provider.upper()} ({self.model})",
+                endpoint=endpoint,
             ) from exc
 
     async def generate_json(

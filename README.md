@@ -91,6 +91,7 @@ yt-agent-mobile/
 │   └── test_connections.py     # Script kiểm tra kết nối toàn diện 7 thành phần ([PASS]/[FAIL])
 └── src/
     ├── __init__.py
+    ├── api_diagnostics.py      # Bắt lỗi API minh bạch (mã HTTP, dòng code, JSON gốc) & /check-apis
     ├── config.py               # Nạp & kiểm tra biến môi trường bằng Pydantic Settings
     ├── db.py                   # Quản lý SQLite bất đồng bộ (5 bảng + tự động migrate + checkpoints.db)
     ├── security.py             # Mã hóa / giải mã OAuth token bằng Fernet
@@ -220,10 +221,11 @@ python run.py
 
 ---
 
-## 💬 Bảng tra cứu 11 lệnh Discord Slash Commands
+## 💬 Bảng tra cứu 12 lệnh Discord Slash Commands
 
 | Lệnh | Cú pháp & Tham số | Chức năng |
 | :--- | :--- | :--- |
+| **`/check-apis`** | `/check-apis` | Chẩn đoán trực tiếp thời gian thực mọi API (SQLite, Gemini, Pixabay, Edge-TTS, Google Drive, YouTube & Quota) kèm mã HTTP và độ trễ `ms`. |
 | **`/ping`** | `/ping` | Kiểm tra độ trễ Discord, trạng thái SQLite, `checkpoints.db`, tiến trình nền `AsyncIOScheduler` và thư mục tạm. |
 | **`/channel-add`** | `/channel-add [niche] [default_format]` | Tạo link đăng nhập Google OAuth. Mở link trên trình duyệt của chính điện thoại đang chạy Termux để liên kết kênh YouTube + Google Drive. |
 | **`/sync-yt`** | `/sync-yt [channel]` | Đồng bộ tên kênh, số sub, danh sách 30 video gần nhất, lượt xem, thời lượng và lịch hẹn giờ từ YouTube về bảng `youtube_videos`. |

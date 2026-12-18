@@ -28,6 +28,10 @@ if str(PROJECT_ROOT) not in sys.path:
 import httpx
 
 import run as runner_module  # noqa: F401 - verifies run.py has no syntax/import errors
+from src.api_diagnostics import (  # noqa: F401
+    format_api_error_embed,
+    run_full_api_diagnostics,
+)
 from src.bot import create_bot  # noqa: F401 - verifies bot.py imports cleanly
 from src.config import Settings, get_settings
 from src.db import Database, get_db

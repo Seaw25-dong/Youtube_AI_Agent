@@ -25,6 +25,9 @@ FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 class GDriveAPIError(RuntimeError):
     """Raised when a Google Drive API v3 operation fails."""
 
+    api_name = "Google Drive API v3"
+    endpoint = "https://www.googleapis.com/drive/v3"
+
 
 class GDriveClient:
     """Google Drive API v3 wrapper sharing OAuth 2.0 credentials with YouTube."""

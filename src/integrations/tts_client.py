@@ -21,6 +21,21 @@ ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
 class TTSClientError(RuntimeError):
     """Raised when text-to-speech synthesis fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        raw_payload: Optional[str] = None,
+        api_name: str = "TTS Service",
+        endpoint: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.raw_payload = raw_payload
+        self.api_name = api_name
+        self.endpoint = endpoint
+
 
 class TTSClient:
     """Async voice synthesis wrapper writing MP3 files to LOCAL_TMP_DIR."""
@@ -85,7 +100,8 @@ class TTSClient:
         except Exception as exc:
             target_path.unlink(missing_ok=True)
             raise TTSClientError(
-                f"{self.provider.upper()} synthesis failed: {exc}"
+                f"{self.provider.upper()} synthesis failed: {exc}",
+                api_name=f"{self.provider.upper()} TTS ({selected_voice})",
             ) from exc
 
         if not target_path.is_file() or target_path.stat().st_size == 0:
@@ -125,7 +141,11 @@ class TTSClient:
                 if resp.status_code >= 400:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")
                     raise TTSClientError(
-                        f"ElevenLabs HTTP {resp.status_code}: {err_body[:200]}"
+                        f"ElevenLabs HTTP {resp.status_code}: {err_body[:200]}",
+                        status_code=resp.status_code,
+                        raw_payload=err_body[:1000],
+                        api_name="ElevenLabs TTS API",
+                        endpoint=url,
                     )
                 with output_path.open("wb") as fh:
                     async for chunk in resp.aiter_bytes(chunk_size=32768):

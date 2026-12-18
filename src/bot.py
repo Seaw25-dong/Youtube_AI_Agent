@@ -27,6 +27,14 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from src.api_diagnostics import (
+    APIDiagnosticError,
+    DiagnosticActionView,
+    capture_api_exception,
+    format_api_error_embed,
+    format_diagnostics_report_embed,
+    run_full_api_diagnostics,
+)
 from src.config import Settings, get_settings
 from src.db import DAILY_QUOTA_GUARD_LIMIT, Database, get_db
 from src.integrations.gdrive_client import GDriveClient
@@ -273,25 +281,28 @@ class JobActionDynamicButton(
         if not isinstance(bot, YTAgentBot):
             return
 
-        job = await bot.db.get_video_job(self.job_id)
-        if job is None:
-            await interaction.response.send_message(
-                f"❌ Không tìm thấy job `{self.job_id}` trong SQLite.", ephemeral=True
-            )
-            return
-
+        # Modal response must be immediate without prior defer()
         if self.action == "revise":
             await interaction.response.send_modal(RevisionModal(bot, self.job_id))
             return
 
+        # Strict timeout prevention: defer within <100ms BEFORE any SQLite or API call
+        await interaction.response.defer(ephemeral=False)
+
+        job = await bot.db.get_video_job(self.job_id)
+        if job is None:
+            await interaction.followup.send(
+                f"❌ Không tìm thấy job `{self.job_id}` trong SQLite.", ephemeral=True
+            )
+            return
+
         if self.action == "cancel":
             if job["state"] == "SCHEDULED":
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "⚠️ Video này đã lên lịch YouTube, không thể hủy tại đây.",
                     ephemeral=True,
                 )
                 return
-            await interaction.response.defer()
             await bot.db.update_video_job(
                 self.job_id,
                 state="CANCELLED",
@@ -319,14 +330,13 @@ class JobActionDynamicButton(
         # Action == "approve" -> Upload draft artifacts to Google Drive in background!
         if job["state"] == "APPROVED":
             folder_link = (job["gdrive_links"] or {}).get("folder_link", "")
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"ℹ️ Job `{self.job_id}` đã được phê duyệt trước đó. "
                 f"{f'[Xem thư mục Drive]({folder_link})' if folder_link else ''}",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.defer()
         if interaction.message is not None:
             try:
                 await interaction.message.edit(view=None)
@@ -394,9 +404,14 @@ class JobActionDynamicButton(
                 )
             except Exception as exc:
                 logger.exception("Google Drive upload failed for job %s", self.job_id)
+                diag = capture_api_exception(
+                    exc,
+                    stage="GOOGLE DRIVE UPLOAD",
+                    default_api_name="Google Drive API v3",
+                )
                 await bot.db.update_video_job(
                     self.job_id,
-                    audit_event=f"Drive upload failed: {exc}",
+                    audit_event=f"Drive upload failed: {diag}",
                 )
                 if interaction.message is not None:
                     try:
@@ -405,8 +420,16 @@ class JobActionDynamicButton(
                         )
                     except Exception:
                         pass
+                err_embed = format_api_error_embed("GOOGLE DRIVE UPLOAD", diag)
+                diag_view = DiagnosticActionView(
+                    traceback_text=diag.traceback_text,
+                    settings=bot.settings,
+                    db=bot.db,
+                )
                 await status_msg.edit(
-                    content=f"❌ **Lỗi tải lên Google Drive cho `{self.job_id}`:** `{exc}`\n_(Đã khôi phục nút bấm để bạn thử lại)_"
+                    content=f"⚠️ Đã khôi phục nút **`[ ✓ Phê duyệt & Tải lên Drive ]`** trên thẻ nháp để bạn thử lại sau khi kiểm tra lỗi:",
+                    embed=err_embed,
+                    view=diag_view,
                 )
 
         bot._spawn_background_task(_upload_to_drive_task())
@@ -648,8 +671,47 @@ class IdeasView(discord.ui.View):
                 )
         except Exception as exc:
             logger.exception("Failed to regenerate ideas")
+            diag = capture_api_exception(
+                exc,
+                stage="REGENERATE IDEAS (LLM)",
+                default_api_name=f"{self.bot.settings.llm_provider.upper()} LLM",
+            )
             await interaction.followup.send(
-                f"❌ **Lỗi tạo lại ý tưởng:** `{exc}`", ephemeral=True
+                embed=format_api_error_embed(diag.stage, diag),
+                view=DiagnosticActionView(
+                    traceback_text=diag.traceback_text,
+                    settings=self.bot.settings,
+                    db=self.bot.db,
+                ),
+                ephemeral=True,
+            )
+
+
+class CheckApisRefreshView(discord.ui.View):
+    """Refresh button on /check-apis status card."""
+
+    def __init__(self, bot: "YTAgentBot") -> None:
+        super().__init__(timeout=600.0)
+        self.bot = bot
+
+        btn = discord.ui.Button(
+            label="🔄 Kiểm tra lại (/check-apis)",
+            style=discord.ButtonStyle.secondary,
+        )
+        btn.callback = self._on_refresh  # type: ignore[method-assign]
+        self.add_item(btn)
+
+    async def _on_refresh(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        results = await run_full_api_diagnostics(
+            settings=self.bot.settings, db=self.bot.db
+        )
+        embed = format_diagnostics_report_embed(results)
+        if interaction.message is not None:
+            await interaction.message.edit(embed=embed, view=CheckApisRefreshView(self.bot))
+        else:
+            await interaction.edit_original_response(
+                embed=embed, view=CheckApisRefreshView(self.bot)
             )
 
 
@@ -937,7 +999,10 @@ class YTAgentBot(commands.Bot):
 
                 # Direct Discord Upload (NO Google Drive upload yet!)
                 await thread.send(
-                    content="🎞️ **BẢN NHÁP VIDEO (CHỜ DUYỆT - CHƯA LÊN DRIVE)**",
+                    content=(
+                        "🎞️ **BẢN NHÁP VIDEO ĐÃ HOÀN THÀNH — CHỜ BẠN DUYỆT**\n"
+                        "*Xem trực tiếp trên điện thoại, chưa tốn dung lượng Drive.*"
+                    ),
                     file=discord.File(
                         str(result.discord_video_path),
                         filename=f"{job_id}_v{version}.mp4",
@@ -959,12 +1024,49 @@ class YTAgentBot(commands.Bot):
 
             except Exception as exc:
                 logger.exception("Pipeline failed for job %s", job_id)
+                diag = (
+                    exc
+                    if isinstance(exc, APIDiagnosticError)
+                    else capture_api_exception(
+                        exc,
+                        stage="VIDEO PIPELINE",
+                        default_api_name="VideoPipeline",
+                    )
+                )
                 await self.db.update_video_job(
                     job_id,
                     state="FAILED",
-                    audit_event=f"Pipeline failed: {exc}",
+                    audit_event=f"[{diag.stage}] {diag}",
                 )
-                await thread.send(f"❌ **Lỗi tạo video `{job_id}`:**\n```\n{exc}\n```")
+
+                async def _retry_pipeline(retry_inter: discord.Interaction) -> None:
+                    await self.db.update_video_job(
+                        job_id,
+                        state="RUNNING",
+                        audit_event=f"Manual retry triggered by {retry_inter.user}",
+                    )
+                    await retry_inter.followup.send(
+                        f"🔄 **Đang thử dựng lại job `{job_id}` (v{version})...**"
+                    )
+                    self.spawn_job_pipeline(
+                        thread=thread,
+                        job_id=job_id,
+                        channel_id=channel_id,
+                        topic=topic,
+                        video_format=video_format,
+                        notes=notes,
+                        revision_feedback=revision_feedback,
+                        version=version,
+                    )
+
+                err_embed = format_api_error_embed(diag.stage, diag)
+                err_view = DiagnosticActionView(
+                    traceback_text=diag.traceback_text,
+                    retry_callback=_retry_pipeline,
+                    settings=self.settings,
+                    db=self.db,
+                )
+                await thread.send(embed=err_embed, view=err_view)
 
         self._spawn_background_task(_runner())
 
@@ -977,12 +1079,13 @@ class YTAgentBot(commands.Bot):
             description="Kiểm tra độ trễ Discord Bot, SQLite và cấu hình hệ thống.",
         )
         async def ping_cmd(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
             latency_ms = round(self.latency * 1000)
             db_health = await self.db.health_check()
             scratch_dir = self.settings.ensure_scratch_dir()
 
             embed = discord.Embed(
-                title="YouTube Automation Agent (Mobile-Lite v1.1 - Phase 2)",
+                title="YouTube Automation Agent (Mobile-Lite v1.1)",
                 color=discord.Color.green() if db_health["ok"] else discord.Color.red(),
             )
             embed.add_field(
@@ -1017,7 +1120,21 @@ class YTAgentBot(commands.Bot):
                 value=f"Scheduler: {sched_txt} | Tmp: `{scratch_dir}`",
                 inline=False,
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
+
+        @self.tree.command(
+            name="check-apis",
+            description="Kiểm tra trực tiếp toàn bộ kết nối API (SQLite, Gemini, Pixabay, Edge-TTS, Drive, YouTube).",
+        )
+        async def check_apis_cmd(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=False)
+            results = await run_full_api_diagnostics(
+                settings=self.settings, db=self.db
+            )
+            embed = format_diagnostics_report_embed(results)
+            await interaction.followup.send(
+                embed=embed, view=CheckApisRefreshView(self)
+            )
 
         @self.tree.command(
             name="sync-yt",
@@ -1045,7 +1162,19 @@ class YTAgentBot(commands.Bot):
                 sync_res = await yt.full_channel_sync(max_results=30)
             except Exception as exc:
                 logger.exception("Failed /sync-yt")
-                await interaction.followup.send(f"❌ **Lỗi đồng bộ YouTube:** `{exc}`")
+                diag = capture_api_exception(
+                    exc,
+                    stage="SYNC YOUTUBE (/sync-yt)",
+                    default_api_name="YouTube Data API v3",
+                )
+                await interaction.followup.send(
+                    embed=format_api_error_embed(diag.stage, diag),
+                    view=DiagnosticActionView(
+                        traceback_text=diag.traceback_text,
+                        settings=self.settings,
+                        db=self.db,
+                    ),
+                )
                 return
 
             c_info = sync_res["channel"]
@@ -1291,16 +1420,26 @@ class YTAgentBot(commands.Bot):
                 )
             except Exception as exc:
                 logger.exception("YouTube scheduled upload failed for %s", clean_job_id)
+                diag = capture_api_exception(
+                    exc,
+                    stage="YOUTUBE SCHEDULE UPLOAD",
+                    default_api_name="YouTube Data API v3",
+                )
                 await self.db.upsert_publish_schedule(
                     job_id=clean_job_id,
                     channel_id=int(job["channel_id"]),
                     publish_at=publish_iso_utc,
                     upload_status="FAILED",
                     verify_status="FAILED",
-                    last_error=str(exc),
+                    last_error=str(diag),
                 )
                 await interaction.followup.send(
-                    f"❌ **Tải lên YouTube thất bại cho `{clean_job_id}`:**\n```\n{exc}\n```"
+                    embed=format_api_error_embed(diag.stage, diag),
+                    view=DiagnosticActionView(
+                        traceback_text=diag.traceback_text,
+                        settings=self.settings,
+                        db=self.db,
+                    ),
                 )
                 return
 
@@ -1362,9 +1501,10 @@ class YTAgentBot(commands.Bot):
             preferred_hours: str,
             min_gap: int,
         ) -> None:
+            await interaction.response.defer(ephemeral=False)
             ch = await self._resolve_active_channel(channel)
             if ch is None:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "❌ Chưa có kênh YouTube nào trong DB. Hãy chạy `/channel-add` trước.",
                     ephemeral=True,
                 )
@@ -1387,7 +1527,7 @@ class YTAgentBot(commands.Bot):
                 if min_gap < 1 or min_gap > 168:
                     raise ValueError("min_gap phải nằm trong khoảng 1 đến 168 giờ.")
             except Exception as exc:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"❌ **Dữ liệu cấu hình không hợp lệ:** {exc}",
                     ephemeral=True,
                 )
@@ -1410,7 +1550,7 @@ class YTAgentBot(commands.Bot):
                 else "`N/A`"
             )
 
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ **Đã lưu cấu hình lịch đăng cho kênh `{ch['name']}` (ID #{ch['id']})**\n"
                 f"- **Ngày ưu tiên:** `{json.dumps(days)}`\n"
                 f"- **Giờ ưu tiên:** `{json.dumps(hours)}`\n"
@@ -1430,10 +1570,11 @@ class YTAgentBot(commands.Bot):
             interaction: discord.Interaction,
             job_id: Optional[str] = None,
         ) -> None:
+            await interaction.response.defer(ephemeral=True)
             if not job_id:
                 jobs = await self.db.list_video_jobs(limit=8)
                 if not jobs:
-                    await interaction.response.send_message(
+                    await interaction.followup.send(
                         "📭 Chưa có video job nào. Hãy gõ `/make-vid` để tạo video đầu tiên!",
                         ephemeral=True,
                     )
@@ -1455,12 +1596,12 @@ class YTAgentBot(commands.Bot):
                     description="\n".join(lines),
                     color=discord.Color.blurple(),
                 )
-                await interaction.response.send_message(embed=embed, ephemeral=True)
+                await interaction.followup.send(embed=embed, ephemeral=True)
                 return
 
             job = await self.db.get_video_job(job_id.strip())
             if job is None:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"❌ Không tìm thấy job `{job_id}`.", ephemeral=True
                 )
                 return
@@ -1500,7 +1641,7 @@ class YTAgentBot(commands.Bot):
                 )
                 embed.add_field(name="Audit Logs gần nhất", value=audit_txt[:950], inline=False)
 
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
         # 5. /schedule-list
         @self.tree.command(
@@ -1508,6 +1649,7 @@ class YTAgentBot(commands.Bot):
             description="Xem danh sách các video đã lên lịch xuất bản lên YouTube.",
         )
         async def schedule_list_cmd(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
             schedules = await self.db.list_publish_schedules(limit=15)
             ch = await self._resolve_active_channel()
 
@@ -1551,7 +1693,7 @@ class YTAgentBot(commands.Bot):
                     )
                 embed.description = "\n".join(lines)
 
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
         # 6. /quota-status
         @self.tree.command(
@@ -1559,6 +1701,7 @@ class YTAgentBot(commands.Bot):
             description="Kiểm tra hạn mức YouTube Data API v3 sử dụng trong ngày (Quota Guard 9,000 units).",
         )
         async def quota_status_cmd(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
             q = await self.db.get_daily_quota()
             used = int(q["units_used"])
             guard = int(q["guard_limit"])
@@ -1591,7 +1734,7 @@ class YTAgentBot(commands.Bot):
             embed.set_footer(
                 text="Chi phí tham khảo: videos.insert = 1,600 units | thumbnails.set = 50 units | channels.list = 1 unit"
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
         # 7. /suggest-ideas
         @self.tree.command(
@@ -1627,8 +1770,18 @@ class YTAgentBot(commands.Bot):
                 )
             except Exception as exc:
                 logger.exception("Error in /suggest-ideas")
+                diag = capture_api_exception(
+                    exc,
+                    stage="SUGGEST IDEAS (/suggest-ideas)",
+                    default_api_name=f"{self.settings.llm_provider.upper()} LLM",
+                )
                 await interaction.followup.send(
-                    f"❌ **Lỗi gợi ý ý tưởng từ LLM:** `{exc}`"
+                    embed=format_api_error_embed(diag.stage, diag),
+                    view=DiagnosticActionView(
+                        traceback_text=diag.traceback_text,
+                        settings=self.settings,
+                        db=self.db,
+                    ),
                 )
                 return
 
@@ -1646,23 +1799,22 @@ class YTAgentBot(commands.Bot):
             interaction: discord.Interaction,
             job_id: str,
         ) -> None:
+            await interaction.response.defer(ephemeral=False)
             clean_id = job_id.strip()
             job = await self.db.get_video_job(clean_id)
             if job is None:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"❌ Không tìm thấy job `{clean_id}`.", ephemeral=True
                 )
                 return
 
             if job["state"] == "SCHEDULED":
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"⚠️ Job `{clean_id}` đã được tải lên & hẹn giờ trên YouTube (`SCHEDULED`). "
                     "Nếu muốn gỡ lịch, hãy xóa trực tiếp trong YouTube Studio.",
                     ephemeral=True,
                 )
                 return
-
-            await interaction.response.defer(ephemeral=False)
 
             # Remove local scratch folders for all versions of this job_id
             removed_dirs = 0
