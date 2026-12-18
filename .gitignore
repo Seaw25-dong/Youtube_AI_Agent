@@ -1,0 +1,35 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Local SQLite databases & OAuth credentials
+data/*
+!data/.gitkeep
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Media scratch & logs
+tmp/
+*.mp3
+*.mp4
+*.wav
+*.webm
+*.m4a
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

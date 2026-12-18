@@ -1,0 +1,1 @@
+# Keep data/ directory tracked while ignoring local databases and secrets.

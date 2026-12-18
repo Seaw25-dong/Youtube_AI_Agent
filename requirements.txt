@@ -1,0 +1,26 @@
+# Core
+pydantic>=2.7
+pydantic-settings
+python-dotenv
+cryptography
+aiohttp
+httpx
+aiosqlite
+apscheduler
+
+# Discord
+discord.py>=2.4
+
+# Orchestrator
+langgraph
+langgraph-checkpoint-sqlite
+
+# Google OAuth, YouTube Data API v3 & Google Drive API v3
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+
+# AI & Media
+google-genai
+openai
+edge-tts
