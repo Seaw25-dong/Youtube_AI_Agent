@@ -95,6 +95,32 @@ class Settings(BaseSettings):
         description="Default ElevenLabs synthesis model ID",
     )
 
+    # Cinematic AI Visuals & Background Music
+    visual_mode: Literal["ai_image", "stock", "hybrid"] = Field(
+        default="ai_image",
+        description="Stage 3 visual generation mode ('ai_image', 'stock', or 'hybrid')",
+    )
+    gemini_image_model: str = Field(
+        default="gemini-3.1-flash-image",
+        description="Primary Gemini image generation model for scenes",
+    )
+    gemini_image_fallback_model: str = Field(
+        default="gemini-3.1-flash-lite-image",
+        description="Fallback Gemini image generation model for scenes",
+    )
+    gemini_thumbnail_model: str = Field(
+        default="gemini-3-pro-image",
+        description="High-detail Gemini image model for cover thumbnails",
+    )
+    ai_image_free_fallback: bool = Field(
+        default=True,
+        description="Fallback to free Flux AI image generator if Gemini API key is on Free Tier (0 image quota)",
+    )
+    local_bgm_dir: Path = Field(
+        default=Path("/sdcard/YT_Agent/bgm"),
+        description="Local folder containing optional royalty-free .mp3/.wav BGM tracks",
+    )
+
     # Stock Media (Pixabay default, Pexels optional)
     stock_provider: Literal["pixabay", "pexels"] = Field(
         default="pixabay",
@@ -152,6 +178,13 @@ class Settings(BaseSettings):
         if isinstance(value, str) and value.strip():
             return value.strip().lower()
         return "pixabay"
+
+    @field_validator("visual_mode", mode="before")
+    @classmethod
+    def _normalize_visual_mode(cls, value: object) -> str:
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+        return "ai_image"
 
     def resolve_project_path(self, path_value: Path) -> Path:
         """Resolve relative paths against the project root directory."""

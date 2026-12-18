@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import random
 import re
 import shutil
 from contextlib import asynccontextmanager
@@ -28,6 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from src.api_diagnostics import capture_api_exception
 from src.config import Settings, get_settings
 from src.db import Database, get_db
+from src.integrations.image_client import ImageClient
 from src.integrations.llm_client import LLMClient
 from src.integrations.stock_client import AspectRatio, StockClient, StockClientError
 from src.integrations.tts_client import TTSClient
@@ -58,7 +61,7 @@ _KEN_BURNS_PALETTES: tuple[tuple[str, str], ...] = (
 _STAGE_LABELS: tuple[str, ...] = (
     "📝 Viết kịch bản...",
     "🎙️ Thu giọng AI...",
-    "🎬 Tải stock...",
+    "🎨 Sinh ảnh AI / Ken Burns...",
     "⚡ FFmpeg Render...",
     "🔍 Auto QA...",
 )
@@ -135,6 +138,7 @@ class PipelineGraphState(TypedDict, total=False):
     scene_durations: list[float]
     scene_clips: list[str]
     stock_summary: str
+    visual_summary: str
     video_path: str
     discord_video_path: str
     thumbnail_path: str
@@ -156,6 +160,7 @@ class PipelineResult:
     storyboard: dict[str, Any]
     qa_report: dict[str, Any]
     stock_summary: str
+    visual_summary: str = ""
 
     def to_local_paths_dict(self) -> dict[str, str]:
         return {
@@ -363,7 +368,7 @@ class VideoPipeline:
             await self._notify(on_progress, 2)
             try:
                 clips, summary = await self._stage3_source_visuals(
-                    scenes=state["storyboard"]["scenes"],
+                    storyboard=state["storyboard"],
                     scene_durations=state["scene_durations"],
                     video_format=state["video_format"],
                     work_dir=Path(state["work_dir"]),
@@ -371,12 +376,13 @@ class VideoPipeline:
                 return {
                     "scene_clips": [str(c) for c in clips],
                     "stock_summary": summary,
+                    "visual_summary": summary,
                 }
             except Exception as exc:
                 raise capture_api_exception(
                     exc,
-                    stage="STAGE 3: STOCK SOURCING",
-                    default_api_name=f"{self.settings.stock_provider.upper()} Stock / Ken Burns",
+                    stage="STAGE 3: AI IMAGE & KEN BURNS",
+                    default_api_name="Gemini Image / Ken Burns Engine",
                 ) from exc
 
         async def node_ffmpeg_render(state: PipelineGraphState) -> dict[str, Any]:
@@ -392,6 +398,7 @@ class VideoPipeline:
                     subtitles_path=Path(state["subtitles_path"]),
                     output_video_path=v_path,
                     thumbnail_path=t_path,
+                    storyboard=state["storyboard"],
                     video_format=state["video_format"],
                     job_dir=j_dir,
                     work_dir=w_dir,
@@ -466,6 +473,7 @@ class VideoPipeline:
             # Clean up heavy intermediate WAV/clip scratch files while preserving final artifacts
             shutil.rmtree(work_dir, ignore_errors=True)
 
+        vis_summary = final_state.get("visual_summary") or final_state["stock_summary"]
         return PipelineResult(
             job_id=job_id,
             version=version,
@@ -477,7 +485,8 @@ class VideoPipeline:
             storyboard_path=Path(final_state["storyboard_path"]),
             storyboard=final_state["storyboard"],
             qa_report=final_state["qa_report"],
-            stock_summary=final_state["stock_summary"],
+            stock_summary=vis_summary,
+            visual_summary=vis_summary,
         )
 
     # ------------------------------------------------------------------
@@ -537,14 +546,18 @@ class VideoPipeline:
             else ""
         )
 
-        prompt = f"""Design a YouTube {video_format} video storyboard for channel "{channel_name}".
+        prompt = f"""Design a YouTube {video_format} video storyboard with cohesive cinematic art direction for channel "{channel_name}".
 Topic: {topic}{notes_block}{rev_block}
 
 {length_spec}
 
-Language rule:
+Language & Visual Art-Direction Rules:
 - Write "title", "description", "tags", and every scene's "text" in {"Vietnamese" if detected_lang == "vi" else "English"} (matching the topic language, unless notes explicitly request another language).
-- Write every scene's "visual_prompt" as 2 to 4 simple ENGLISH stock video search keywords (e.g., "golden sunrise ocean", "ancient book candle", "forest rain").
+- Write "visual_style" in ENGLISH as a unified art-direction bible applied across ALL scenes (e.g., "cinematic warm golden-hour lighting, shallow depth of field, atmospheric volumetric rays, photorealistic 35mm film grain, peaceful spiritual mood, no text, no watermark").
+- Write "thumbnail_prompt" in ENGLISH as a striking, high-contrast focal image prompt for the cover thumbnail (strictly NO text, NO letters, NO logos, NO watermark).
+- For EVERY scene:
+  - "image_prompt": A vivid, concrete ENGLISH visual scene description tailored for AI image generation matching that exact narration beat (explicitly avoiding text, logos, watermarks, or distorted faces).
+  - "visual_prompt": 2 to 3 simple ENGLISH stock video fallback keywords (e.g., "sunrise mountain clouds").
 
 Do NOT repeat or closely duplicate these recent channel video titles:
 {exclude_block}
@@ -555,9 +568,12 @@ Return ONLY a valid JSON object matching this exact schema:
   "title": "Compelling video title (max 90 chars)",
   "description": "Engaging YouTube description with 3-5 relevant hashtags",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5"],
+  "visual_style": "cinematic warm golden-hour lighting, shallow depth of field, atmospheric volumetric rays, photorealistic 35mm film grain, peaceful spiritual mood, no text, no watermark",
+  "thumbnail_prompt": "A dramatic high-contrast focal scene symbolizing the core message, golden volumetric light breaking through dark storm clouds over calm water, no text, no watermark",
   "scenes": [
     {{
       "text": "Spoken voiceover narration for scene 1 (plain spoken words only, no stage directions)",
+      "image_prompt": "Wide cinematic shot of golden dawn sunlight piercing mist over quiet olive trees and a stone path, peaceful atmosphere, no text",
       "visual_prompt": "sunrise mountain clouds",
       "duration_sec": 8.0
     }}
@@ -568,16 +584,25 @@ Return ONLY a valid JSON object matching this exact schema:
         raw = await llm.generate_json(
             prompt,
             system_instruction=(
-                "You are an expert YouTube scriptwriter and media director. "
-                "Always output clean, valid JSON with punchy hooks and clear spoken narration."
+                "You are an expert YouTube scriptwriter and cinematic art director. "
+                "Always output clean, valid JSON with cohesive visual storytelling and punchy spoken narration."
             ),
             temperature=0.65,
-            max_tokens=2048,
+            max_tokens=2400,
         )
 
         raw_scenes = raw.get("scenes")
         if not isinstance(raw_scenes, list) or not raw_scenes:
             raise VideoPipelineError("LLM storyboard did not contain a valid scenes list.")
+
+        default_visual_style = (
+            "cinematic warm golden-hour lighting, shallow depth of field, "
+            "atmospheric volumetric light rays, photorealistic 35mm film grain, "
+            "serene spiritual atmosphere, no text, no watermark"
+        )
+        visual_style = (
+            str(raw.get("visual_style") or "").strip() or default_visual_style
+        )
 
         cleaned_scenes: list[dict[str, Any]] = []
         for idx, sc in enumerate(raw_scenes[:10], start=1):
@@ -589,11 +614,20 @@ Return ONLY a valid JSON object matching this exact schema:
             vis = str(sc.get("visual_prompt") or topic).strip()
             vis = re.sub(r"[^a-zA-Z0-9\s]", " ", vis)
             vis = " ".join(vis.split()[:4]) or "nature landscape"
+
+            img_prompt = str(sc.get("image_prompt") or "").strip()
+            if not img_prompt:
+                img_prompt = (
+                    f"Cinematic scene illustrating {vis}, peaceful dramatic lighting, "
+                    "photorealistic detail, no text, no watermark"
+                )
+
             est_dur = float(sc.get("duration_sec") or max(4.0, len(narration.split()) / 2.4))
             cleaned_scenes.append(
                 {
                     "scene_index": idx,
                     "text": narration,
+                    "image_prompt": img_prompt,
                     "visual_prompt": vis,
                     "duration_sec": round(est_dur, 2),
                 }
@@ -610,6 +644,13 @@ Return ONLY a valid JSON object matching this exact schema:
         if video_format == "SHORTS" and "#shorts" not in title.lower() and len(title) <= 86:
             title = f"{title} #Shorts"
 
+        thumbnail_prompt = str(raw.get("thumbnail_prompt") or "").strip()
+        if not thumbnail_prompt:
+            thumbnail_prompt = (
+                f"High-contrast dramatic focal cover art for '{topic}', "
+                f"{cleaned_scenes[0]['image_prompt']}, no text, no letters, no watermark"
+            )
+
         tags_raw = raw.get("tags")
         tags = (
             [str(t).strip() for t in tags_raw if str(t).strip()][:12]
@@ -622,6 +663,8 @@ Return ONLY a valid JSON object matching this exact schema:
             "title": title,
             "description": str(raw.get("description") or title).strip(),
             "tags": tags,
+            "visual_style": visual_style,
+            "thumbnail_prompt": thumbnail_prompt,
             "scenes": cleaned_scenes,
         }
 
@@ -773,67 +816,115 @@ Return ONLY a valid JSON object matching this exact schema:
         return voiceover_path, scene_durations
 
     # ------------------------------------------------------------------
-    # Stage 3: Stock Sourcing + Ken Burns FFmpeg Fallback
+    # Stage 3: Cinematic AI Image + 4-Way Ken Burns (with Stock & Gradient Fallbacks)
     # ------------------------------------------------------------------
     async def _stage3_source_visuals(
         self,
         *,
-        scenes: list[dict[str, Any]],
+        storyboard: dict[str, Any],
         scene_durations: list[float],
         video_format: VideoFormat,
         work_dir: Path,
     ) -> tuple[list[Path], str]:
+        scenes: list[dict[str, Any]] = storyboard["scenes"]
+        visual_style: str = str(storyboard.get("visual_style") or "")
         aspect: AspectRatio = "9:16" if video_format == "SHORTS" else "16:9"
         width, height = (720, 1280) if video_format == "SHORTS" else (1280, 720)
-        fps = 24
+        fps = 30
+        mode = self.settings.visual_mode  # "ai_image" (default) | "hybrid" | "stock"
 
+        image_client = ImageClient(settings=self.settings)
         stock_client = StockClient(settings=self.settings)
+
+        ai_models_used: dict[str, int] = {}
         stock_hits = 0
-        fallback_hits = 0
-        circuit_open = False
+        gradient_hits = 0
+        last_error_reason = ""
+
+        stock_circuit_open = False
+        pooled_stock_urls: list[str] = []
         used_urls: set[str] = set()
         normalized_clips: list[Path] = []
 
         for idx, (scene, dur) in enumerate(zip(scenes, scene_durations)):
             out_clip = work_dir / f"scene_clip_{idx:02d}.mp4"
-            downloaded_raw: Optional[Path] = None
+            prefer_ai = mode == "ai_image" or (mode == "hybrid" and idx % 2 == 0)
 
-            if not circuit_open:
+            # 1) Primary / Fallback 1: AI Image + Smooth 4-Direction Ken Burns
+            if prefer_ai:
+                img_path = work_dir / f"ai_scene_{idx:02d}.png"
+                try:
+                    img_res = await image_client.generate_scene_image(
+                        prompt=str(scene.get("image_prompt") or scene["visual_prompt"]),
+                        style_bible=visual_style,
+                        output_path=img_path,
+                        format_type=video_format,
+                    )
+                    await self._animate_image_ken_burns(
+                        image_path=img_path,
+                        out_clip=out_clip,
+                        scene_idx=idx,
+                        duration=dur,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                    )
+                    img_path.unlink(missing_ok=True)
+                    m_used = str(img_res.get("model_used") or "ai-image")
+                    ai_models_used[m_used] = ai_models_used.get(m_used, 0) + 1
+                    normalized_clips.append(out_clip)
+                    continue
+                except Exception as exc:
+                    img_path.unlink(missing_ok=True)
+                    last_error_reason = str(exc)[:90]
+                    logger.warning(
+                        "AI scene image failed on scene %d (%s) -> cascading to stock fallback",
+                        idx + 1,
+                        last_error_reason,
+                    )
+
+            # 2) Fallback 2 (or primary when VISUAL_MODE=stock/hybrid): Stock Video
+            downloaded_raw: Optional[Path] = None
+            if not stock_circuit_open:
                 try:
                     matches = await stock_client.search_videos(
                         scene["visual_prompt"],
                         aspect_ratio=aspect,
-                        per_page=4,
+                        per_page=8,
                         min_duration=2,
                         max_duration=90,
                     )
-                    chosen_url: Optional[str] = None
                     for m in matches:
                         u = m.get("download_url")
-                        if u and u not in used_urls:
-                            chosen_url = u
-                            used_urls.add(u)
-                            break
-                    if not chosen_url and matches:
-                        chosen_url = matches[0].get("download_url")
-
-                    if chosen_url:
-                        raw_path = work_dir / f"raw_stock_{idx:02d}.mp4"
-                        downloaded_raw = await stock_client.download_clip(
-                            chosen_url, output_path=raw_path
-                        )
+                        if u and u not in pooled_stock_urls:
+                            pooled_stock_urls.append(u)
                 except StockClientError as exc:
                     err_txt = str(exc)
+                    last_error_reason = err_txt[:90]
                     logger.warning(
-                        "Stock search fallback triggered on scene %d (%s): %s",
+                        "Stock search fallback notice on scene %d (%s): %s",
                         idx + 1,
                         scene["visual_prompt"],
                         err_txt,
                     )
                     if "429" in err_txt or "not set" in err_txt or "401" in err_txt:
-                        circuit_open = True
+                        stock_circuit_open = True
                 except Exception as exc:
-                    logger.warning("Stock download error on scene %d: %s", idx + 1, exc)
+                    last_error_reason = str(exc)[:90]
+                    logger.warning("Stock query error on scene %d: %s", idx + 1, exc)
+
+            # Pick any unused URL from current matches or previously pooled 200-OK stock URLs
+            chosen_url = next((u for u in pooled_stock_urls if u not in used_urls), None)
+            if chosen_url:
+                try:
+                    used_urls.add(chosen_url)
+                    raw_path = work_dir / f"raw_stock_{idx:02d}.mp4"
+                    downloaded_raw = await stock_client.download_clip(
+                        chosen_url, output_path=raw_path
+                    )
+                except Exception as exc:
+                    last_error_reason = str(exc)[:90]
+                    logger.warning("Stock clip download failed on scene %d: %s", idx + 1, exc)
 
             if downloaded_raw and downloaded_raw.is_file():
                 ok = await self._normalize_stock_clip(
@@ -850,7 +941,35 @@ Return ONLY a valid JSON object matching this exact schema:
                     normalized_clips.append(out_clip)
                     continue
 
-            # Fallback: Procedural atmospheric Ken Burns panning visual via FFmpeg
+            # If hybrid/stock mode failed on stock, try AI Image before resorting to gradient!
+            if not prefer_ai:
+                img_path = work_dir / f"ai_scene_fb_{idx:02d}.png"
+                try:
+                    img_res = await image_client.generate_scene_image(
+                        prompt=str(scene.get("image_prompt") or scene["visual_prompt"]),
+                        style_bible=visual_style,
+                        output_path=img_path,
+                        format_type=video_format,
+                    )
+                    await self._animate_image_ken_burns(
+                        image_path=img_path,
+                        out_clip=out_clip,
+                        scene_idx=idx,
+                        duration=dur,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                    )
+                    img_path.unlink(missing_ok=True)
+                    m_used = str(img_res.get("model_used") or "ai-image")
+                    ai_models_used[m_used] = ai_models_used.get(m_used, 0) + 1
+                    normalized_clips.append(out_clip)
+                    continue
+                except Exception as exc:
+                    img_path.unlink(missing_ok=True)
+                    last_error_reason = str(exc)[:90]
+
+            # 3) Last Resort Only: FFmpeg atmospheric gradient Ken Burns placeholder
             await self._render_ken_burns_placeholder(
                 out_clip=out_clip,
                 scene_idx=idx,
@@ -860,14 +979,101 @@ Return ONLY a valid JSON object matching this exact schema:
                 fps=fps,
                 work_dir=work_dir,
             )
-            fallback_hits += 1
+            gradient_hits += 1
             normalized_clips.append(out_clip)
 
-        summary = (
-            f"{stock_hits} stock ({stock_client.provider}), "
-            f"{fallback_hits} Ken Burns fallback"
+        total_scenes = len(scenes)
+        ai_total = sum(ai_models_used.values())
+        summary_parts: list[str] = []
+        if ai_total > 0:
+            models_tag = ", ".join(f"{k}:{v}" for k, v in ai_models_used.items())
+            summary_parts.append(f"{ai_total}/{total_scenes} AI Image (Ken Burns • {models_tag})")
+        if stock_hits > 0:
+            summary_parts.append(f"{stock_hits}/{total_scenes} Stock ({stock_client.provider})")
+        if gradient_hits > 0:
+            reason_note = f": {last_error_reason}" if last_error_reason else ""
+            summary_parts.append(f"{gradient_hits}/{total_scenes} Gradient Fallback{reason_note}")
+
+        visual_summary = " + ".join(summary_parts) if summary_parts else "N/A"
+        return normalized_clips, visual_summary
+
+    async def _animate_image_ken_burns(
+        self,
+        *,
+        image_path: Path,
+        out_clip: Path,
+        scene_idx: int,
+        duration: float,
+        width: int,
+        height: int,
+        fps: int = 30,
+    ) -> None:
+        """Animate a still AI image with 2x overscan and 4-way smooth Ken Burns camera motion."""
+        overscan_w = width * 2   # 1440 for SHORTS, 2560 for LONG_FORM
+        overscan_h = height * 2  # 2560 for SHORTS, 1440 for LONG_FORM
+        total_frames = max(15, math.ceil(duration * fps) + 2)
+        fade_d = min(0.22, max(0.08, duration * 0.08))
+        fade_out_st = max(fade_d, duration - fade_d)
+
+        motion_mode = scene_idx % 4
+        if motion_mode == 0:
+            # 0: Slow zoom-in toward center
+            z_expr = "min(zoom+0.0008,1.15)"
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = "ih/2-(ih/zoom/2)"
+        elif motion_mode == 1:
+            # 1: Slow zoom-out from 1.15 to 1.0
+            z_expr = "if(lte(on,1),1.15,max(zoom-0.0008,1.0))"
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = "ih/2-(ih/zoom/2)"
+        elif motion_mode == 2:
+            # 2: Gentle pan left-to-right at subtle zoom 1.10
+            z_expr = "1.10"
+            x_expr = f"(iw-iw/zoom)*min(on/{total_frames},1)"
+            y_expr = "ih/2-(ih/zoom/2)"
+        else:
+            # 3: Gentle pan right-to-left at subtle zoom 1.10
+            z_expr = "1.10"
+            x_expr = f"(iw-iw/zoom)*(1-min(on/{total_frames},1))"
+            y_expr = "ih/2-(ih/zoom/2)"
+
+        vf = (
+            f"scale={overscan_w}:{overscan_h}:force_original_aspect_ratio=increase,"
+            f"crop={overscan_w}:{overscan_h},"
+            f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
+            f"d={total_frames}:s={width}x{height}:fps={fps},"
+            f"fade=t=in:st=0:d={fade_d:.3f},"
+            f"fade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f},"
+            f"setsar=1,format=yuv420p"
         )
-        return normalized_clips, summary
+
+        code, _, err = await _run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-threads",
+                "2",
+                "-i",
+                str(image_path),
+                "-vf",
+                vf,
+                "-t",
+                f"{duration:.3f}",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                str(out_clip),
+            ],
+            timeout=120.0,
+        )
+        if code != 0 or not out_clip.is_file():
+            raise VideoPipelineError(
+                f"FFmpeg AI Ken Burns animation failed on scene {scene_idx + 1}: {err[-220:]}"
+            )
 
     async def _normalize_stock_clip(
         self,
@@ -879,9 +1085,13 @@ Return ONLY a valid JSON object matching this exact schema:
         height: int,
         fps: int,
     ) -> bool:
+        fade_d = min(0.20, max(0.08, duration * 0.08))
+        fade_out_st = max(fade_d, duration - fade_d)
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1,fps={fps},format=yuv420p"
+            f"crop={width}:{height},setsar=1,fps={fps},"
+            f"fade=t=in:st=0:d={fade_d:.3f},fade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f},"
+            f"format=yuv420p"
         )
         code, _, err = await _run_cmd(
             [
@@ -901,7 +1111,7 @@ Return ONLY a valid JSON object matching this exact schema:
                 "-c:v",
                 "libx264",
                 "-preset",
-                "ultrafast",
+                "veryfast",
                 "-crf",
                 "23",
                 str(out_clip),
@@ -1004,52 +1214,54 @@ Return ONLY a valid JSON object matching this exact schema:
             raise VideoPipelineError(f"Ken Burns zoompan render failed: {err[:200]}")
 
     # ------------------------------------------------------------------
-    # Stage 4: FFmpeg Composition (Ducking BGM + -14 LUFS + Subtitles + Thumbnail)
+    # Stage 4: FFmpeg Composition (Local/Synth BGM + -14 LUFS + Subtitles + AI Thumbnail)
     # ------------------------------------------------------------------
-    async def _stage4_compose_ffmpeg(
-        self,
-        *,
-        scene_clips: list[Path],
-        voiceover_path: Path,
-        subtitles_path: Path,
-        output_video_path: Path,
-        thumbnail_path: Path,
-        video_format: VideoFormat,
-        job_dir: Path,
-        work_dir: Path,
+    async def _prepare_bgm_track(
+        self, *, total_dur: float, work_dir: Path
     ) -> Path:
-        # 1. Stitch normalized scene clips losslessly
-        clips_txt = work_dir / "clips_concat.txt"
-        clips_txt.write_text(
-            "\n".join(f"file '{c.name}'" for c in scene_clips) + "\n",
-            encoding="utf-8",
-        )
-        stitched_video = work_dir / "stitched_visuals.mp4"
-        code, _, err = await _run_cmd(
-            [
-                "ffmpeg",
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(clips_txt),
-                "-c",
-                "copy",
-                str(stitched_video),
-            ],
-            cwd=work_dir,
-            timeout=60.0,
-        )
-        if code != 0:
-            raise VideoPipelineError(f"Failed to stitch scene clips: {err[:200]}")
-
-        total_dur = await probe_media_duration(voiceover_path)
-
-        # 2. Generate royalty-free warm ambient harmonic BGM pad matching video duration
+        """Select a random track from /sdcard/YT_Agent/bgm/ if present, else synthesize ambient pad."""
         bgm_path = work_dir / "bgm.wav"
         fade_out_start = max(0.2, total_dur - 1.8)
+
+        bgm_dir = self.settings.resolve_project_path(self.settings.local_bgm_dir)
+        candidates: list[Path] = []
+        if bgm_dir.is_dir():
+            for ext in ("*.mp3", "*.wav", "*.m4a", "*.ogg", "*.flac"):
+                candidates.extend(bgm_dir.glob(ext))
+
+        if candidates:
+            chosen_bgm = random.choice(candidates)
+            logger.info("Using local BGM track: %s", chosen_bgm.name)
+            code, _, err = await _run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                    str(chosen_bgm),
+                    "-t",
+                    f"{total_dur:.3f}",
+                    "-af",
+                    f"afade=t=in:st=0:d=1.2,afade=t=out:st={fade_out_start:.3f}:d=1.8",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(bgm_path),
+                ],
+                timeout=45.0,
+            )
+            if code == 0 and bgm_path.is_file():
+                return bgm_path
+            logger.warning(
+                "Local BGM track '%s' failed (%s); falling back to ambient synth.",
+                chosen_bgm.name,
+                err[:140],
+            )
+
         aeval_expr = (
             "0.16*sin(2*PI*220*t)*(0.85+0.15*sin(2*PI*0.25*t))"
             "+0.13*sin(2*PI*261.63*t)*(0.85+0.15*cos(2*PI*0.20*t))"
@@ -1078,6 +1290,52 @@ Return ONLY a valid JSON object matching this exact schema:
         )
         if code != 0:
             raise VideoPipelineError(f"BGM synthesis failed: {err[:200]}")
+        return bgm_path
+
+    async def _stage4_compose_ffmpeg(
+        self,
+        *,
+        scene_clips: list[Path],
+        voiceover_path: Path,
+        subtitles_path: Path,
+        output_video_path: Path,
+        thumbnail_path: Path,
+        video_format: VideoFormat,
+        job_dir: Path,
+        work_dir: Path,
+        storyboard: Optional[dict[str, Any]] = None,
+    ) -> Path:
+        # 1. Stitch normalized scene clips losslessly (each clip already includes smooth fade in/out)
+        clips_txt = work_dir / "clips_concat.txt"
+        clips_txt.write_text(
+            "\n".join(f"file '{c.name}'" for c in scene_clips) + "\n",
+            encoding="utf-8",
+        )
+        stitched_video = work_dir / "stitched_visuals.mp4"
+        code, _, err = await _run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(clips_txt),
+                "-c",
+                "copy",
+                str(stitched_video),
+            ],
+            cwd=work_dir,
+            timeout=60.0,
+        )
+        if code != 0:
+            raise VideoPipelineError(f"Failed to stitch scene clips: {err[:200]}")
+
+        total_dur = await probe_media_duration(voiceover_path)
+
+        # 2. Prepare BGM track (random file from /sdcard/YT_Agent/bgm/ or FFmpeg ambient synth)
+        bgm_path = await self._prepare_bgm_track(total_dur=total_dur, work_dir=work_dir)
 
         # 3. Mix voiceover + BGM with sidechain auto-ducking (-20dB during speech)
         #    and normalize integrated loudness to -14 LUFS, while burning safe-area subtitles
@@ -1163,28 +1421,49 @@ Return ONLY a valid JSON object matching this exact schema:
         if code != 0 or not output_video_path.is_file():
             raise VideoPipelineError(f"Final FFmpeg render failed: {err[-350:]}")
 
-        # 4. Extract high-contrast sharpened frame for thumbnail.jpg
-        thumb_ts = max(0.5, total_dur * 0.35)
-        code, _, err = await _run_cmd(
-            [
-                "ffmpeg",
-                "-y",
-                "-ss",
-                f"{thumb_ts:.2f}",
-                "-i",
-                str(output_video_path),
-                "-vf",
-                "eq=contrast=1.18:saturation=1.22:brightness=0.02,unsharp=5:5:0.8:3:3:0.4",
-                "-frames:v",
-                "1",
-                "-q:v",
-                "2",
-                str(thumbnail_path),
-            ],
-            timeout=30.0,
-        )
-        if code != 0 or not thumbnail_path.is_file():
-            raise VideoPipelineError(f"Thumbnail extraction failed: {err[:200]}")
+        # 4. Generate AI cover thumbnail (gemini-3-pro-image -> fallback), or extract 35% FFmpeg frame
+        ai_thumb_ok = False
+        sb_obj = storyboard or {}
+        thumb_prompt = str(sb_obj.get("thumbnail_prompt") or "").strip()
+        vis_style = str(sb_obj.get("visual_style") or "").strip()
+        if thumb_prompt and self.settings.visual_mode in ("ai_image", "hybrid"):
+            try:
+                img_client = ImageClient(settings=self.settings)
+                await img_client.generate_thumbnail(
+                    prompt=thumb_prompt,
+                    style_bible=vis_style,
+                    output_path=thumbnail_path,
+                    format_type=video_format,
+                )
+                ai_thumb_ok = thumbnail_path.is_file() and thumbnail_path.stat().st_size > 10240
+            except Exception as exc:
+                logger.warning(
+                    "AI thumbnail generation fallback to FFmpeg frame extraction: %s",
+                    str(exc)[:140],
+                )
+
+        if not ai_thumb_ok:
+            thumb_ts = max(0.5, total_dur * 0.35)
+            code, _, err = await _run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    f"{thumb_ts:.2f}",
+                    "-i",
+                    str(output_video_path),
+                    "-vf",
+                    "eq=contrast=1.18:saturation=1.22:brightness=0.02,unsharp=5:5:0.8:3:3:0.4",
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "2",
+                    str(thumbnail_path),
+                ],
+                timeout=30.0,
+            )
+            if code != 0 or not thumbnail_path.is_file():
+                raise VideoPipelineError(f"Thumbnail extraction failed: {err[:200]}")
 
         # 5. Ensure Discord direct upload stays safely under Discord's 10 MB attachment limit
         if output_video_path.stat().st_size <= int(9.2 * 1024 * 1024):

@@ -102,6 +102,7 @@ yt-agent-mobile/
     └── integrations/
         ├── __init__.py
         ├── google_oauth.py     # Máy chủ OAuth 2.0 cục bộ (aiohttp localhost:8080/oauth/callback)
+        ├── image_client.py     # Client sinh ảnh AI 9:16 / 16:9 & thumbnail (Gemini Image + fallback)
         ├── youtube_client.py   # Wrapper YouTube Data API v3 (sync kênh, resumable upload, thumbnail)
         ├── gdrive_client.py    # Wrapper Google Drive API v3 (tạo thư mục YT_Agent, lưu bộ tệp duyệt)
         ├── llm_client.py       # Client LLM đa nhà cung cấp (mặc định Google Gemini, hỗ trợ OpenAI)

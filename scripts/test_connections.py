@@ -37,6 +37,7 @@ from src.config import Settings, get_settings
 from src.db import Database, get_db
 from src.integrations.gdrive_client import GDriveClient
 from src.integrations.google_oauth import GOOGLE_OAUTH_SCOPES, GoogleOAuthManager
+from src.integrations.image_client import ImageClient
 from src.integrations.llm_client import LLMClient
 from src.integrations.stock_client import StockClient
 from src.integrations.tts_client import TTSClient
@@ -155,6 +156,12 @@ async def check_llm(settings: Settings) -> CheckResult:
     return CheckResult(label, bool(res["ok"]), str(res["detail"]))
 
 
+async def check_gemini_image(settings: Settings) -> CheckResult:
+    client = ImageClient(settings=settings)
+    res = await client.health_check()
+    return CheckResult("Gemini Image Model", bool(res["ok"]), str(res["detail"]))
+
+
 async def check_edge_tts(settings: Settings) -> list[CheckResult]:
     results: list[CheckResult] = []
     edge_client = TTSClient(provider="edge", settings=settings)
@@ -266,15 +273,22 @@ async def run_all_checks() -> list[CheckResult]:
     db = get_db()
 
     sqlite_res = await check_sqlite_and_security(settings, db)
-    ffmpeg_res, discord_res, llm_res, tts_list, pexels_res, google_res = (
-        await asyncio.gather(
-            check_ffmpeg(),
-            check_discord_token(settings),
-            check_llm(settings),
-            check_edge_tts(settings),
-            check_pexels(settings),
-            check_google_oauth(settings, db),
-        )
+    (
+        ffmpeg_res,
+        discord_res,
+        llm_res,
+        image_res,
+        tts_list,
+        pexels_res,
+        google_res,
+    ) = await asyncio.gather(
+        check_ffmpeg(),
+        check_discord_token(settings),
+        check_llm(settings),
+        check_gemini_image(settings),
+        check_edge_tts(settings),
+        check_pexels(settings),
+        check_google_oauth(settings, db),
     )
 
     return [
@@ -282,6 +296,7 @@ async def run_all_checks() -> list[CheckResult]:
         ffmpeg_res,
         discord_res,
         llm_res,
+        image_res,
         *tts_list,
         pexels_res,
         google_res,

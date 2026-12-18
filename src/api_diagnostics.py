@@ -460,6 +460,27 @@ async def run_full_api_diagnostics(
             "error": redact_secrets(str(exc), cfg),
         }
 
+    # 2b. Gemini Image Model Metadata Endpoint (GET /v1beta/models/{GEMINI_IMAGE_MODEL})
+    try:
+        from src.integrations.image_client import ImageClient
+
+        img_client = ImageClient(settings=cfg)
+        img_hc = await img_client.health_check()
+        results["Gemini Image Model"] = {
+            "status": "PASS" if img_hc["ok"] else "FAIL",
+            "code": img_hc.get("code", 200 if img_hc["ok"] else 0),
+            "latency": f"{img_hc.get('latency_ms', 0)}ms",
+            "detail": img_hc["detail"] if img_hc["ok"] else "",
+            "error": "" if img_hc["ok"] else img_hc["detail"],
+        }
+    except Exception as exc:
+        results["Gemini Image Model"] = {
+            "status": "FAIL",
+            "code": 0,
+            "latency": "0ms",
+            "error": redact_secrets(str(exc), cfg),
+        }
+
     # 3. Pixabay / Stock Video API Ping (note: Pixabay requires per_page >= 3)
     t0 = time.perf_counter()
     try:

@@ -152,7 +152,7 @@ def _build_approval_embed(
         value=f"`{auto_rev_count}` / `{human_rev_count}`",
         inline=True,
     )
-    embed.add_field(name="Nguồn hình ảnh", value=f"`{stock_summary}`", inline=False)
+    embed.add_field(name="🎨 Hình ảnh", value=f"`{stock_summary}`", inline=False)
     embed.set_footer(
         text="Bước 1: Xem video trực tiếp ở trên -> Bấm Phê duyệt để tải lên Google Drive."
     )
@@ -962,13 +962,15 @@ class YTAgentBot(commands.Bot):
 
                 existing_job = await self.db.get_video_job(job_id)
                 prev_req = dict((existing_job or {}).get("request") or {})
+                vis_sum = result.visual_summary or result.stock_summary
                 prev_req.update(
                     {
                         "topic": topic,
                         "notes": notes,
                         "storyboard": result.storyboard,
                         "qa_report": result.qa_report,
-                        "stock_summary": result.stock_summary,
+                        "visual_summary": vis_sum,
+                        "stock_summary": vis_sum,
                     }
                 )
                 total_auto_rev = int((existing_job or {}).get("auto_rev_count") or 0) + auto_rev
@@ -983,7 +985,7 @@ class YTAgentBot(commands.Bot):
                     auto_rev_count=total_auto_rev,
                     audit_event=(
                         f"Rendered v{version} ({result.qa_report.get('duration_sec')}s, "
-                        f"QA={'PASS' if result.qa_report.get('passed') else 'WARN'})"
+                        f"QA={'PASS' if result.qa_report.get('passed') else 'WARN'}, {vis_sum})"
                     ),
                 )
 
@@ -991,7 +993,7 @@ class YTAgentBot(commands.Bot):
                     await progress_msg.edit(
                         content=(
                             f"✅ **Hoàn tất dựng video `{job_id}` (v{version})!**\n"
-                            "📝 ~~Viết kịch bản~~ ➔ 🎙️ ~~Thu giọng AI~~ ➔ 🎬 ~~Tải stock~~ ➔ ⚡ ~~FFmpeg Render~~ ➔ 🔍 **Auto QA hoàn tất**"
+                            "📝 ~~Viết kịch bản~~ ➔ 🎙️ ~~Thu giọng AI~~ ➔ 🎨 ~~Sinh ảnh AI / Ken Burns~~ ➔ ⚡ ~~FFmpeg Render~~ ➔ 🔍 **Auto QA hoàn tất**"
                         )
                     )
                 except Exception:
@@ -1100,8 +1102,8 @@ class YTAgentBot(commands.Bot):
                 name="Providers",
                 value=(
                     f"LLM: `{self.settings.llm_provider}`\n"
-                    f"TTS: `{self.settings.tts_provider}`\n"
-                    f"Stock: `{self.settings.stock_provider}`"
+                    f"Visual: `{self.settings.visual_mode}` (`{self.settings.gemini_image_model}`)\n"
+                    f"TTS: `{self.settings.tts_provider}`"
                 ),
                 inline=True,
             )
