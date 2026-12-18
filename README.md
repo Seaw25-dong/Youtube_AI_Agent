@@ -221,13 +221,14 @@ python run.py
 
 ---
 
-## 💬 Bảng tra cứu 12 lệnh Discord Slash Commands
+## 💬 Bảng tra cứu 13 lệnh Discord Slash Commands
 
 | Lệnh | Cú pháp & Tham số | Chức năng |
 | :--- | :--- | :--- |
 | **`/check-apis`** | `/check-apis` | Chẩn đoán trực tiếp thời gian thực mọi API (SQLite, Gemini, Pixabay, Edge-TTS, Google Drive, YouTube & Quota) kèm mã HTTP và độ trễ `ms`. |
 | **`/ping`** | `/ping` | Kiểm tra độ trễ Discord, trạng thái SQLite, `checkpoints.db`, tiến trình nền `AsyncIOScheduler` và thư mục tạm. |
 | **`/channel-add`** | `/channel-add [niche] [default_format]` | Tạo link đăng nhập Google OAuth. Mở link trên trình duyệt của chính điện thoại đang chạy Termux để liên kết kênh YouTube + Google Drive. |
+| **`/channel-list`** | `/channel-list` | Xem danh sách các kênh YouTube đã kết nối, số subscribers/videos, ID thư mục Drive và chính sách lịch ưu tiên. |
 | **`/sync-yt`** | `/sync-yt [channel]` | Đồng bộ tên kênh, số sub, danh sách 30 video gần nhất, lượt xem, thời lượng và lịch hẹn giờ từ YouTube về bảng `youtube_videos`. |
 | **`/suggest-ideas`** | `/suggest-ideas [count] [focus]` | AI phân tích 50 video đã đăng để gợi ý `1–4` ý tưởng mới không trùng lặp, kèm nút **`🎬 Tạo #1`–`#4`** và nút **`🔄 Tạo lại (Regenerate)`**. |
 | **`/make-vid`** | `/make-vid topic [format] [notes]` | **Bước 1:** Tạo Thread riêng, chạy pipeline 5 bước + Auto QA, gửi trực tiếp file `.mp4` vào Thread kèm 3 nút: **Phê duyệt & Tải lên Drive**, **Yêu cầu sửa**, **Hủy bỏ**. |

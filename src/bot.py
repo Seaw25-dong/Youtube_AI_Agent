@@ -1206,6 +1206,46 @@ class YTAgentBot(commands.Bot):
             await interaction.followup.send(embed=embed)
 
         @self.tree.command(
+            name="channel-list",
+            description="Xem danh sách các kênh YouTube đã liên kết, thư mục Drive và chính sách lịch đăng.",
+        )
+        async def channel_list_cmd(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            channels = await self.db.list_channels(active_only=False)
+            if not channels:
+                await interaction.followup.send(
+                    "📭 Chưa có kênh YouTube nào được liên kết. Hãy chạy `/channel-add` để thêm kênh đầu tiên!",
+                    ephemeral=True,
+                )
+                return
+
+            embed = discord.Embed(
+                title=f"📺 Danh sách Kênh YouTube ({len(channels)} kênh)",
+                color=discord.Color.blue(),
+            )
+            for ch in channels:
+                pol = ch.get("schedule_policy") or {}
+                pol_str = (
+                    f"{pol.get('preferred_days')} @ {pol.get('preferred_hours')} (gap {pol.get('min_gap_hours')}h)"
+                    if pol
+                    else "Mặc định"
+                )
+                handle = f" ({ch['channel_handle']})" if ch.get("channel_handle") else ""
+                status_icon = "🟢" if ch.get("is_active", 1) == 1 else "⚪"
+                embed.add_field(
+                    name=f"{status_icon} #{ch['id']} — {ch['name']}{handle}",
+                    value=(
+                        f"• **YouTube ID:** `{ch['youtube_channel_id']}`\n"
+                        f"• **Subs / Videos:** `{ch.get('subscriber_count', 0):,}` / `{ch.get('video_count', 0):,}`\n"
+                        f"• **Drive Folder ID:** `{ch.get('gdrive_folder_id') or 'Chưa tạo'}`\n"
+                        f"• **Lịch ưu tiên:** `{pol_str}`\n"
+                        f"• **Sync gần nhất:** `{ch.get('last_synced_at') or 'N/A'}`"
+                    ),
+                    inline=False,
+                )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+
+        @self.tree.command(
             name="channel-add",
             description="Liên kết kênh YouTube + Google Drive qua OAuth 2.0.",
         )

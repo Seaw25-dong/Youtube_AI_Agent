@@ -1,0 +1,551 @@
+================================================================================
+         YOUTUBE VIDEO AUTOMATION AGENT (MOBILE-LITE v1.1)
+         TÀI LIỆU KỸ THUẬT, KIẾN TRÚC & VẬN HÀNH TOÀN DIỆN
+================================================================================
+Dự án          : YouTube Video Automation Agent (Mobile-Lite v1.1)
+Thư mục gốc    : /root/yt-agent-mobile/
+Thư mục nháp   : /sdcard/YT_Agent/tmp/
+Kho mã nguồn   : https://github.com/Seaw25-dong/Youtube_AI_Agent
+Kiến trúc      : Single-Process Asyncio (Discord Bot + LangGraph + FFmpeg + APScheduler)
+Nền tảng       : Android Termux / Termux PRoot-Distro (ARM64 Linux)
+================================================================================
+
+
+================================================================================
+## SECTION 1: TỔNG QUAN HỆ THỐNG (SYSTEM OVERVIEW)
+================================================================================
+
+### 1.1. Mục tiêu & Triết lý thiết kế
+**YouTube Video Automation Agent (Mobile-Lite v1.1)** là hệ thống tự động hóa khép kín quy trình sáng tạo nội dung YouTube (cả **Shorts dọc 9:16** và **Long-form ngang 16:9**) chạy trực tiếp trên một chiếc điện thoại **Android** thông qua môi trường **Termux** mà không cần máy chủ đám mây, Docker, PostgreSQL, Redis hay Amazon S3.
+
+Toàn bộ quyền điều khiển được đặt trong ứng dụng **Discord** trên điện thoại theo nguyên tắc **"Con người kiểm duyệt trung tâm — Quy trình 2 bước nghiêm ngặt (Strict Two-Step Human-in-the-Loop)"**:
+1. **Bước 1 — Dựng nháp cục bộ & Xem trực tiếp ngay trên Discord (`/make-vid`):**
+   Hệ thống viết kịch bản AI, tổng hợp giọng đọc, tải video nền, ghép nhạc nền tự động giảm âm lượng khi có lời thoại (auto-ducking `-20dB`), chuẩn hóa độ lớn âm thanh chuẩn YouTube (`-14 LUFS`), đóng cứng phụ đề vào vùng an toàn, chạy kiểm định tự động (Auto QA) và **đính kèm trực tiếp tệp `.mp4` lên Discord Thread** để xem ngay trên điện thoại. Ở bước này hệ thống **TUYỆT ĐỐI CHƯA** tải tệp lên Google Drive hay YouTube nhằm tiết kiệm dung lượng đám mây và hạn mức API.
+2. **Bước 2 — Phê duyệt lưu trữ Drive & Lên lịch xuất bản YouTube tách biệt (`/schedule-vid`):**
+   Chỉ khi người dùng bấm nút **`[ ✓ Phê duyệt & Tải lên Drive ]`**, hệ thống mới đẩy bộ 4 tệp thành phẩm lên Google Drive (`YT_Agent/{job_id}`) và chuyển trạng thái sang `APPROVED`. Sau đó, lệnh `/schedule-vid` mới thực hiện Resumable Upload đưa video lên YouTube Studio ở chế độ hẹn giờ (`private` + `publishAt` + `thumbnail.jpg`).
+
+### 1.2. Môi trường Thực thi (Runtime Environment)
+- **Hệ điều hành:** Android (chạy trực tiếp trên Termux ARM64 hoặc container Termux PRoot-Distro Debian/Ubuntu).
+- **Ngôn ngữ & Runtime:** Python `3.12+` (tương thích hoàn toàn tới Python `3.14` trên kiến trúc `aarch64`).
+- **Cơ sở dữ liệu:** SQLite bất đồng bộ qua `aiosqlite` bật chế độ `WAL (Write-Ahead Logging)`, `foreign_keys=ON`, `busy_timeout=5000ms` — cho phép đọc/ghi đồng thời an toàn trong tiến trình đơn.
+- **Điều phối Pipeline:** `LangGraph` (`StateGraph`) kết hợp `AsyncSqliteSaver` lưu vết trạng thái bền vững sau mỗi công đoạn vào `data/checkpoints.db`.
+- **Xử lý Đa phương tiện:** `FFmpeg` & `FFprobe` bản gốc (native C/ARM64) tích hợp `libx264`, `aac`, `libass` (đóng phụ đề `.srt`), `sidechaincompress` (auto-ducking), `loudnorm` (EBU R128 `-14 LUFS`), và `zoompan` (hiệu ứng Ken Burns fallback).
+- **Bảo vệ tài nguyên di động:**
+  - `asyncio.Semaphore(1)`: Chỉ cho phép **DUY NHẤT 1 tiến trình FFmpeg render** tại mọi thời điểm để ngăn hệ điều hành Android giết tiến trình do tràn bộ nhớ (Low Memory Killer / OOM).
+  - `-threads 2`: Giới hạn luồng mã hóa H.264 nhằm giữ nhiệt độ CPU điện thoại mát và ổn định.
+  - `termux-wake-lock` / `termux-wake-unlock`: Tự động giữ thức CPU trong suốt thời gian dựng video và nhả khóa ngay trong khối `finally:` khi hoàn tất.
+  - **Quota Guard (9,000 / 10,000 units):** Chốt chặn an toàn ngăn vượt trần hạn mức YouTube Data API v3 hàng ngày.
+
+### 1.3. Sơ đồ Kiến trúc Tiến trình Đơn (Single-Process Asyncio Architecture)
+```text
++------------------------------------------------------------------------------+
+|                   ANDROID TERMUX SINGLE PYTHON PROCESS (run.py)              |
+|                                                                              |
+|  +------------------------+      +----------------------------------------+  |
+|  | Discord Bot (bot.py)   |      | Background Scheduler (scheduler.py)    |  |
+|  | - 13 Slash Commands    |      | - APScheduler AsyncIOScheduler (UTC)   |  |
+|  | - Instant <1s defer()  |      | - 15m: Xác minh video hẹn giờ PUBLIC   |  |
+|  | - DynamicItem Buttons  |      | - 6h : Đồng bộ kênh (/sync-yt ngầm)    |  |
+|  | - Revision Modals      |      | - 6h : Dọn rác /sdcard/YT_Agent/tmp    |  |
+|  +-----------+------------+      +-------------------+--------------------+  |
+|              |                                       |                       |
+|              v                                       v                       |
+|  +------------------------------------------------------------------------+  |
+|  |         Transparent API Diagnostics Layer (api_diagnostics.py)         |  |
+|  |  Bắt mã HTTP, file:line, func(), raw JSON payload & Red Diagnostic UI  |  |
+|  +-----------+---------------------------------------+--------------------+  |
+|              |                                       |                       |
+|              v                                       v                       |
+|  +-------------------------------+   +------------------------------------+  |
+|  | VideoPipeline (Semaphore(1))  |   | Third-Party Async Integrations     |  |
+|  | + Termux Wake-Lock            |   | - GoogleOAuth (localhost:8080)     |  |
+|  | + LangGraph (checkpoints.db)  |   | - YouTubeClient (Data API v3)      |  |
+|  | 1. Storyboard -> 2. Edge-TTS  |   | - GDriveClient  (Drive API v3)     |  |
+|  | 3. Pixabay/KB -> 4. FFmpeg    |   | - LLMClient     (Gemini / OpenAI)  |  |
+|  | 5. Auto QA (ffprobe/ebur128)  |   | - TTSClient     (Edge / 11Labs)    |  |
+|  +---------------+---------------+   | - StockClient   (Pixabay / Pexels) |  |
+|                  |                   +-----------------+------------------+  |
+|                  v                                     v                     |
+|  +------------------------------------------------------------------------+  |
+|  |   SQLite WAL (data/agent.db - 5 bảng) + Fernet Cipher (security.py)    |  |
+|  |   Scratch Media Buffer (/sdcard/YT_Agent/tmp/{job_id}_v{ver}/)         |  |
+|  +------------------------------------------------------------------------+  |
++------------------------------------------------------------------------------+
+```
+
+
+================================================================================
+## SECTION 2: CẤU TRÚC THƯ MỤC & FILE (PROJECT STRUCTURE)
+================================================================================
+
+```text
+/root/yt-agent-mobile/
+├── .env                        # Tệp cấu hình khóa bí mật thực tế (chmod 600, gitignored)
+├── .env.example                # Khuôn mẫu biến môi trường an toàn để chia sẻ qua Git
+├── .gitignore                  # Quy tắc loại trừ .env, .venv/, data/*.db, client_secret.json
+├── README.md                   # Hướng dẫn tổng quan hiển thị trên GitHub
+├── requirements.txt            # Danh sách thư viện Python tương thích ARM64 / Termux
+├── run.py                      # Điểm khởi chạy hợp nhất (SQLite + Scheduler + Discord Bot)
+├── data/                       # Thư mục dữ liệu bền vững cục bộ (gitignored trừ .gitkeep)
+│   ├── .gitkeep
+│   ├── agent.db                # Cơ sở dữ liệu SQLite chính (5 bảng nghiệp vụ, chế độ WAL)
+│   ├── checkpoints.db          # Cơ sở dữ liệu SQLite của LangGraph AsyncSqliteSaver
+│   └── client_secret.json      # Khóa OAuth 2.0 Client tải từ Google Cloud Console
+├── scripts/
+│   ├── setup_termux.sh         # Script cài gói hệ thống Termux/PRoot, tạo thư mục tạm & .venv
+│   └── test_connections.py     # Công cụ kiểm tra độc lập 7 kết nối hạ tầng ([PASS]/[FAIL])
+└── src/
+    ├── __init__.py             # Định danh gói nguồn và phiên bản (v1.1.0)
+    ├── config.py               # Quản lý, chuẩn hóa & kiểm tra cấu hình qua Pydantic Settings
+    ├── db.py                   # Lớp truy xuất SQLite bất đồng bộ, tự động migrate & Quota Guard
+    ├── security.py             # Mã hóa / giải mã đối xứng Google OAuth token bằng Fernet
+    ├── api_diagnostics.py      # Bắt lỗi tường minh (file:line, HTTP code, JSON) & /check-apis
+    ├── slot_calculator.py      # Thuật toán tính khung giờ vàng & chống va chạm lịch (min_gap)
+    ├── video_pipeline.py       # Động cơ dựng video 5 giai đoạn (LangGraph + FFmpeg + Auto QA)
+    ├── scheduler.py            # Bộ lập lịch nền APScheduler chạy chung vòng lặp asyncio
+    ├── bot.py                  # Điều khiển Discord Bot (13 lệnh slash, Threads, Modals, Views)
+    └── integrations/
+        ├── __init__.py
+        ├── google_oauth.py     # Máy chủ callback aiohttp localhost:8080 gộp 3 quyền Google
+        ├── youtube_client.py   # Giao tiếp YouTube Data API v3 (sync, resumable upload, thumb)
+        ├── gdrive_client.py    # Giao tiếp Google Drive API v3 (lưu trữ bộ 4 tệp đã duyệt)
+        ├── llm_client.py       # Giao tiếp LLM đa luồng (mặc định Google Gemini, hỗ trợ OpenAI)
+        ├── tts_client.py       # Giao tiếp TTS (mặc định Microsoft Edge-TTS free, hỗ trợ 11Labs)
+        └── stock_client.py     # Giao tiếp kho video nền (mặc định Pixabay, hỗ trợ Pexels)
+```
+
+### Chi tiết vai trò kỹ thuật từng tệp cốt lõi
+1. **`src/config.py`**:
+   - Dùng `pydantic_settings.BaseSettings` nạp biến từ `.env`, tự động ép kiểu an toàn (ví dụ chuỗi rỗng `DISCORD_GUILD_ID=` chuyển thành `None`), chuẩn hóa chữ thường cho tên provider, và cung cấp `ensure_scratch_dir()` kiểm tra quyền ghi thực tế vào `/sdcard/YT_Agent/tmp` (tự động fallback về `./data/tmp` nếu chưa chạy `termux-setup-storage`).
+2. **`src/db.py`**:
+   - Khởi tạo đồng thời `data/agent.db` (5 bảng chuẩn) và `data/checkpoints.db` (`AsyncSqliteSaver`).
+   - Có bộ nâng cấp lược đồ không mất dữ liệu (`_migrate_legacy_tables_if_needed`) bảo toàn token kênh đã đăng nhập, cung cấp đầy đủ hàm CRUD cho kênh, lịch sử video, job dựng phim, lịch xuất bản và bộ đếm hạn mức `Quota Guard` (`DAILY_QUOTA_GUARD_LIMIT = 9000`).
+3. **`src/security.py`**:
+   - Đóng gói `cryptography.fernet.Fernet` trong lớp `TokenCipher`, mã hóa toàn bộ cấu trúc JSON của Google `Credentials` (bao gồm `token`, `refresh_token`, `client_secret`) thành chuỗi ký tự an toàn trước khi ghi xuống đĩa.
+4. **`src/video_pipeline.py`**:
+   - Thực thi `StateGraph` 5 nút của LangGraph dưới sự bảo vệ của `_RENDER_SEMAPHORE = asyncio.Semaphore(1)` và context manager `termux_wake_lock()`.
+   - Tích hợp trọn vẹn từ sinh kịch bản JSON chống trùng, thu giọng Edge-TTS, chia dòng phụ đề `.srt`, tải clip Pixabay kèm mạch ngắt (circuit-breaker) tự chuyển qua render hiệu ứng Ken Burns khi gặp lỗi 429, trộn âm thanh `sidechaincompress` + `loudnorm=-14 LUFS`, đóng phụ đề `libass`, cắt ảnh bìa `thumbnail.jpg` tới kiểm định `ffprobe`/`ebur128`.
+5. **`src/api_diagnostics.py`**:
+   - Không cho phép bất kỳ lỗi ngầm (silent failure) nào xảy ra. Tự động lần ngược stack trace (`_extract_source_frame`) tìm đúng tệp `.py`, số dòng và tên hàm trong dự án; bóc tách mã HTTP + JSON lỗi gốc; tự động che giấu khóa bí mật (`redact_secrets`); dựng thẻ Embed đỏ kèm hướng khắc phục tiếng Việt và vận hành lệnh `/check-apis`.
+6. **`src/slot_calculator.py`**:
+   - Đọc `schedule_policy_json` của kênh (`preferred_days`, `preferred_hours`, `min_gap_hours`) và danh sách các lịch hẹn đã đặt để gợi ý các khung giờ trống tiếp theo trong vòng 60 ngày mà không bao giờ vi phạm khoảng cách tối thiểu `min_gap`.
+7. **`src/bot.py`**:
+   - Trung tâm giao tiếp người dùng qua `discord.py` v2.x. Áp dụng quy tắc `await interaction.response.defer()` ngay dòng đầu tiên của mọi lệnh/nút bấm, quản lý Thread riêng cho từng video job, thẻ duyệt bền vững `JobActionDynamicButton(DynamicItem)` (không mất tác dụng kể cả khi khởi động lại Bot), hộp thoại `RevisionModal` và `IdeasView` có nút `[ 🔄 Tạo lại (Regenerate) ]`.
+8. **`run.py` & `scripts/test_connections.py`**:
+   - `run.py`: Khởi tạo DB, kích hoạt `AgentBackgroundScheduler` và chạy vòng lặp sự kiện `YTAgentBot` với cơ chế tắt an toàn (`finally: scheduler.shutdown()`).
+   - `scripts/test_connections.py`: Kịch bản kiểm tra độc lập cả cú pháp import lẫn kết nối thực tế của 7 thành phần hạ tầng, in bảng ASCII `[PASS]` / `[FAIL]` căn lề tự động.
+
+
+================================================================================
+## SECTION 3: 6 LUỒNG HOẠT ĐỘNG CHÍNH (6 CORE WORKFLOWS)
+================================================================================
+
+--------------------------------------------------------------------------------
+### LUỒNG 1: Liên kết Kênh & Xác thực OAuth 2.0 (`/channel-add`, `/channel-list`, `/sync-yt`)
+--------------------------------------------------------------------------------
+- **Trigger:** Người dùng gõ lệnh `/channel-add [niche] [default_format]` trên Discord.
+- **Vòng đời xử lý từng bước:**
+  1. Bot gọi `defer(ephemeral=True)` ngay lập tức, kiểm tra sự tồn tại của `./data/client_secret.json` và tính hợp lệ của `FERNET_MASTER_KEY`.
+  2. `GoogleOAuthManager.start_local_oauth_session()` khóa cổng bằng `_server_lock`, khởi chạy máy chủ HTTP bất đồng bộ `aiohttp.web` lắng nghe tại `http://127.0.0.1:8080/oauth/callback`.
+  3. Sinh đường dẫn ủy quyền Google OAuth 2.0 (`access_type="offline"`, `prompt="consent"`) yêu cầu gộp **3 scopes** trong một lần cấp phép duy nhất:
+     - `https://www.googleapis.com/auth/youtube.upload`
+     - `https://www.googleapis.com/auth/youtube.readonly`
+     - `https://www.googleapis.com/auth/drive.file`
+  4. Bot gửi link đăng nhập ở chế độ riêng tư (`ephemeral`) cho người dùng mở bằng trình duyệt Chrome ngay trên chiếc điện thoại Android đang chạy Termux.
+  5. Khi người dùng bấm "Allow", trình duyệt chuyển hướng về `http://localhost:8080/oauth/callback?state=...&code=...`:
+     - Máy chủ `aiohttp` đối chiếu tham số `state` chống tấn công CSRF, đổi `code` lấy `Credentials` (bao gồm `access_token` và `refresh_token`) trong luồng `asyncio.to_thread`.
+     - Gọi `YouTubeClient.get_my_channel_info()` (`channels.list(mine=True)`) lấy ID kênh, tên kênh, handle `@...`, số sub và tổng số video.
+     - Gọi `GDriveClient.ensure_folder("YT_Agent")` tìm hoặc tạo sẵn thư mục gốc `YT_Agent` trên Google Drive.
+     - Mã hóa chuỗi JSON của `Credentials` bằng `TokenCipher.encrypt_json()` (Fernet) và lưu/cập nhật vào bảng `channels`.
+     - Trả trang HTML thông báo thành công về trình duyệt điện thoại, tự đóng máy chủ cổng `8080` và gửi tin nhắn xác nhận kèm thông tin kênh vào Discord.
+  6. Mỗi khi gọi API về sau, `load_channel_credentials()` tự động kiểm tra `creds.expired`: nếu hết hạn sẽ âm thầm gọi `creds.refresh()`, mã hóa lại token mới bằng Fernet và cập nhật xuống SQLite.
+
+--------------------------------------------------------------------------------
+### LUỒNG 2: Tạo Video Nháp Cục Bộ (`/make-vid` & `/suggest-ideas`) — CHỈ TẠO NHÁP
+--------------------------------------------------------------------------------
+- **Trigger:** Người dùng gõ `/make-vid topic [format] [notes]` hoặc bấm nút `[ 🎬 Tạo #1..#4 ]` từ thẻ `/suggest-ideas`.
+- **Vòng đời xử lý từng bước:**
+  1. **Phản hồi tức thì & Mở không gian làm việc:**
+     - Gọi `defer(ephemeral=False)` trong `< 100ms`.
+     - Sinh mã định danh `job_id = vid_xxxxxx`, tạo **Discord Thread riêng** tên `🎬 [vid_xxxxxx] <chủ đề>...` và ghi bản ghi trạng thái `RUNNING` vào bảng `video_jobs`.
+  2. **Bảo vệ phần cứng & Khởi chạy LangGraph:**
+     - Chờ khóa `_RENDER_SEMAPHORE` (`Semaphore(1)`), bật `termux-wake-lock`, tạo thư mục làm việc `/sdcard/YT_Agent/tmp/{job_id}_v1/` và chạy đồ thị `StateGraph` 5 nút có lưu vết vào `data/checkpoints.db`.
+     - Trong suốt quá trình chạy, Bot liên tục cập nhật thanh tiến độ trực tiếp trong Thread:
+       `📝 Viết kịch bản... ➔ 🎙️ Thu giọng AI... ➔ 🎬 Tải stock... ➔ ⚡ FFmpeg Render... ➔ 🔍 Auto QA...`
+  3. **Stage 1 — LLM Storyboard (Chống trùng lặp):**
+     - Truy vấn SQLite `youtube_videos` + `video_jobs` lấy danh sách 30–35 tiêu đề gần nhất đưa vào danh sách cấm lặp lại.
+     - Tự động nhận diện ngôn ngữ (tiếng Việt hoặc tiếng Anh) từ chủ đề người dùng nhập.
+     - Gọi Gemini (`gemini-3.5-flash-lite`) hoặc OpenAI sinh kịch bản cấu trúc JSON (`title`, `description`, `tags`, `scenes[]` với lời thoại `text` và từ khóa tìm video tiếng Anh `visual_prompt`), lưu thành `storyboard.json`.
+  4. **Stage 2 — Edge-TTS & Phụ đề `.srt` chính xác từng mili-giây:**
+     - Tự chọn giọng đọc phù hợp (`en-US-ChristopherNeural` cho tiếng Anh, `vi-VN-NamMinhNeural` cho tiếng Việt).
+     - Thu âm từng cảnh thành tệp WAV chuẩn `44.1kHz Stereo PCM` kèm khoảng nghỉ hơi tự nhiên `0.18s`, đo thời lượng thực tế bằng `ffprobe`.
+     - Nếu định dạng là `SHORTS` mà tổng lời thoại vượt `56.5s`, tự động tinh chỉnh nhịp độ `atempo` để đảm bảo tổng thời lượng luôn nằm gọn dưới ngưỡng `59s` của YouTube Shorts.
+     - Chia câu thoại thành từng cụm 5–7 từ dễ đọc trên màn hình dọc và nội suy mốc thời gian khớp tuyệt đối với âm thanh thực tế ra tệp `subtitles.srt`.
+  5. **Stage 3 — Sourcing Pixabay Clips & Fallback Ken Burns:**
+     - Truy vấn Pixabay API (hoặc Pexels) theo tỷ lệ `9:16` (`720x1280` cho `SHORTS`) hoặc `16:9` (`1280x720` cho `LONG_FORM`), ưu tiên luồng HD 720p/1080p để không gây quá tải RAM điện thoại, cắt/lặp khớp đúng độ dài từng cảnh.
+     - **Cơ chế tự phục hồi (Fallback):** Nếu cảnh nào không tìm thấy clip hoặc gặp giới hạn `HTTP 429` từ Cloudflare/Pixabay, hệ thống lập tức dựng cảnh nền gradient ánh sáng hạt phim kết hợp chuyển động thu phóng mượt mà **Ken Burns (`zoompan`)** bằng FFmpeg — đảm bảo tiến trình không bao giờ đứt gãy.
+  6. **Stage 4 — FFmpeg Render, Auto-Ducking `-20dB`, `-14 LUFS`, Safe Subtitles & Thumbnail:**
+     - Ghép nối các cảnh video, tổng hợp nhạc nền ambient hòa âm không bản quyền khớp thời lượng.
+     - Trộn âm thanh bằng bộ lọc `sidechaincompress` tự động ép nhỏ nhạc nền xuống ~`-20dB` mỗi khi có tiếng người đọc và nâng nhẹ nhạc nền ở các nhịp nghỉ, sau đó chuẩn hóa độ lớn tích hợp về đúng **`-14 LUFS`** (`loudnorm=I=-14:TP=-1.5:LRA=11`).
+     - Đóng phụ đề `subtitles.srt` bằng `libass` vào **vùng an toàn (Safe Area)** (`MarginV=66` cho Shorts để không bị giao diện tên kênh/mô tả của ứng dụng YouTube che khuất).
+     - Trích xuất khung hình sắc nét ở mốc 35% thời lượng video, tăng độ tương phản & độ bão hòa màu làm ảnh thu nhỏ `thumbnail.jpg`.
+     - Kiểm tra kích thước tệp: nếu video dài vượt `9.2 MB`, tự tạo thêm bản `discord_preview.mp4` nén gọn dưới ngưỡng 10 MB của Discord (trong khi vẫn giữ nguyên bản gốc chất lượng cao `output.mp4` cho Drive và YouTube).
+  7. **Stage 5 — Kiểm định Auto QA & Đính kèm trực tiếp lên Discord:**
+     - Chạy `ffprobe` + bộ phân tích `ebur128` & `silencedetect` kiểm tra 4 tiêu chí: luồng H.264/AAC hợp lệ, thời lượng Shorts `<= 59.0s`, độ lớn âm thanh nằm trong dải chuẩn (`-26` đến `-7 LUFS`), và tỷ lệ khoảng lặng `< 55%`. Nếu phát hiện lỗi QA ở lần đầu, tự động kích hoạt 1 vòng tự sửa (`auto_rev_count = 1`).
+     - Xóa thư mục trung gian `work/`, lưu trạng thái `AWAITING_APPROVAL` vào `video_jobs`.
+     - **Gửi trực tiếp tệp `.mp4` vào Discord Thread** qua `discord.File` kèm thông điệp:
+       `🎞️ BẢN NHÁP VIDEO ĐÃ HOÀN THÀNH — CHỜ BẠN DUYỆT (Xem trực tiếp trên điện thoại, chưa tốn dung lượng Drive)`
+       và thẻ Embed thông số QA cùng 3 nút bấm tương tác (**chưa** tải lên Google Drive).
+
+--------------------------------------------------------------------------------
+### LUỒNG 3: Phê Duyệt, Yêu Cầu Sửa & Lưu Trữ Google Drive (`ApprovalView`)
+--------------------------------------------------------------------------------
+- **Trigger:** Người dùng xem xong video ngay trong Discord Thread và bấm 1 trong 3 nút trên thẻ duyệt (`JobActionDynamicButton` hoạt động bền vững kể cả sau khi Bot khởi động lại):
+  1. **Nút Xanh `[ ✓ Phê duyệt & Tải lên Drive ]`:**
+     - Gọi `defer()` ngay dòng đầu, ẩn cụm nút để chống bấm đúp và hiển thị trạng thái đang tải lên đám mây.
+     - Chạy tác vụ nền `GDriveClient.upload_job_artifacts()`: đảm bảo thư mục con `YT_Agent/{job_id}` trên Google Drive và tải trọn bộ 4 tệp thành phẩm (`video.mp4`, `thumbnail.jpg`, `subtitles.srt`, `storyboard.json`) bằng giao thức resumable.
+     - Cập nhật trạng thái job trong SQLite thành **`APPROVED`**, lưu toàn bộ liên kết vào cột `gdrive_links_json` và ghi nhận lịch sử vào `audit_logs_json`.
+     - Tính toán khung giờ trống hợp lệ tiếp theo từ `slot_calculator.py` và gửi thông báo xác nhận kèm link mở thư mục Drive và câu lệnh `/schedule-vid` mẫu để người dùng sao chép nhanh.
+  2. **Nút Sửa `[ ✏️ Yêu cầu sửa ]`:**
+     - Bật cửa sổ `RevisionModal` trên màn hình Discord để người dùng nhập yêu cầu chỉnh sửa (ví dụ: *"Đổi câu mở đầu mạnh mẽ hơn, rút ngắn xuống 35 giây"*).
+     - Khi gửi Modal: tăng `human_rev_count` và `current_version` (`v2`, `v3`...), lưu góp ý vào `request_json`, vô hiệu hóa nút ở thẻ cũ và tự động kích hoạt lại `VideoPipeline` dựng bản mới ngay trong cùng Thread đó.
+  3. **Nút Đỏ `[ ✖ Hủy bỏ ]` (hoặc lệnh `/cancel-job`):**
+     - Chuyển trạng thái job sang **`CANCELLED`**, gỡ các nút bấm trên thẻ nháp và ghi log kiểm toán. (Với `/cancel-job`, hệ thống xóa sạch luôn các thư mục `/sdcard/YT_Agent/tmp/{job_id}_v*` trên bộ nhớ máy).
+
+--------------------------------------------------------------------------------
+### LUỒNG 4: Lên Lịch Đăng YouTube Chuyên Biệt (`/schedule-vid`)
+--------------------------------------------------------------------------------
+- **Trigger:** Người dùng gõ `/schedule-vid job_id publish_at [title] [description]`.
+- **Vòng đời xử lý từng bước:**
+  1. Gọi `defer(ephemeral=False)` ngay lập tức.
+  2. **Kiểm tra điều kiện tiên quyết:**
+     - Tra cứu `video_jobs`: Bắt buộc `state == "APPROVED"`. Nếu job vẫn đang `AWAITING_APPROVAL`, từ chối và nhắc người dùng bấm phê duyệt lên Drive trước.
+     - Kiểm tra thời gian `publish_at`: Nếu người dùng truyền `auto` (hoặc `next`), tự động lấy khung giờ trống chuẩn tiếp theo từ `slot_calculator.py`. Nếu truyền `YYYY-MM-DD HH:MM`, chuyển từ múi giờ máy sang chuẩn ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`), đảm bảo mốc hẹn nằm ở tương lai và không vi phạm khoảng cách `min_gap_hours` với các video đã hẹn trước đó.
+     - Kiểm tra **Quota Guard**: Chi phí tải video (`1,600 units`) + ảnh thu nhỏ (`50 units`) = `1,650 units`. Nếu tổng lượng dùng trong ngày vượt ngưỡng an toàn `9,000 units`, chặn tải lên trước khi chạm trần khóa của Google.
+  3. **Resumable Upload lên YouTube Studio:**
+     - Ghi trạng thái tạm `UPLOADING` vào `publish_schedules`.
+     - Gọi `YouTubeClient.upload_scheduled_video()` đẩy `output.mp4` theo từng khối 4 MB (`MediaFileUpload(..., resumable=True)`) kèm cơ chế tự thử lại theo cấp số nhân nếu gặp lỗi mạng `500/502/503/504`.
+     - Thiết lập `status.privacyStatus = "private"` kết hợp `status.publishAt = "<ISO_UTC>"` và `selfDeclaredMadeForKids = False`.
+     - Tải tiếp ảnh bìa `thumbnail.jpg` qua `thumbnails().set(...)` (nếu kênh YouTube chưa xác minh số điện thoại bị lỗi `403` cho custom thumbnail, hệ thống ghi chú trạng thái thumbnail rõ ràng mà không làm hỏng video đã lên lịch).
+  4. **Đồng bộ Trạng thái & Thông báo:**
+     - Cộng hạn mức đã tiêu thụ (`1,600`–`1,650 units`) vào bảng `daily_quota`.
+     - Lưu bản ghi video vào `youtube_videos`, cập nhật `publish_schedules` (`upload_status="SCHEDULED"`, `verify_status="VERIFIED"`) và chuyển `video_jobs.state = "SCHEDULED"`.
+     - Gửi thông báo hoàn tất kèm đường dẫn chỉnh sửa trực tiếp trong YouTube Studio (`https://studio.youtube.com/video/{id}/edit`) và thông báo chéo vào Thread gốc của job.
+
+--------------------------------------------------------------------------------
+### LUỒNG 5: Cấu Hình Lịch Kênh & Tác Vụ Nền (`/schedule-setup`, `/schedule-list`, `scheduler.py`)
+--------------------------------------------------------------------------------
+- **Trigger:** Người dùng gõ `/schedule-setup channel preferred_days preferred_hours min_gap` và tiến trình nền `AgentBackgroundScheduler`.
+- **Vòng đời xử lý:**
+  1. Chuẩn hóa danh sách ngày trong tuần (`MON`..`SUN` — chấp nhận cả dạng dấu phẩy `MON,WED,FRI` lẫn mảng JSON `["MON","WED","FRI"]`), danh sách khung giờ vàng 24h (`HH:MM`), và khoảng cách tối thiểu `min_gap` (`1–168` giờ).
+  2. Lưu cấu hình vào cột `channels.schedule_policy_json` và chạy `calculate_next_slots()` tính ngay **3 khung giờ trống hợp lệ tiếp theo** hiển thị cho người dùng kiểm chứng.
+  3. Lệnh `/schedule-list` kết hợp dữ liệu từ `publish_schedules` và `slot_calculator.py` để trình bày toàn bộ danh sách video đang chờ công chiếu cùng các khe lịch trống sắp tới.
+  4. Ở hậu trường, `AgentBackgroundScheduler` (`APScheduler` chạy chung vòng lặp `asyncio` với `misfire_grace_time` tương thích chế độ ngủ Android Doze):
+     - **Mỗi 15 phút (`verify_due_publications`):** Kiểm tra các video đã qua mốc `publish_at`, gọi `videos.list` (`1 unit`) xác nhận YouTube đã tự mở khóa video sang `public` và cập nhật trạng thái `PUBLISHED`.
+     - **Mỗi 6 giờ (`periodic_channel_sync`):** Tự động đồng bộ lượt xem và danh sách video mới nếu hạn mức Quota trong ngày còn dư trên `2,000 units`.
+     - **Mỗi 6 giờ (`cleanup_stale_scratch_dirs`):** Tự xóa các thư mục tạm quá 24 giờ của những job đã `SCHEDULED`, `CANCELLED` hoặc `FAILED` trong `/sdcard/YT_Agent/tmp/`.
+
+--------------------------------------------------------------------------------
+### LUỒNG 6: Chẩn Đoán & Giám Sát Lỗi Tường Minh (`/check-apis`, Error Card & `/quota-status`)
+--------------------------------------------------------------------------------
+- **Trigger:** Khi người dùng chủ động gõ `/check-apis`, `/quota-status`, hoặc bất kỳ khi nào xảy ra lỗi mạng/API ở bất cứ giai đoạn nào.
+- **Cơ chế hoạt động:**
+  1. **Không lỗi câm (Zero Silent Failures):** Mọi khối gọi API và cả 5 nút của LangGraph đều đi qua `capture_api_exception()` trong `src/api_diagnostics.py`.
+  2. **Bóc tách chẩn đoán 5 chiều:**
+     - **Vị trí mã nguồn:** Lần ngược traceback lấy chính xác `tên_file.py:số_dòng` và `tên_hàm()` bên trong dự án.
+     - **Mã trạng thái HTTP:** Bóc tách `400`, `401`, `403`, `404`, `429`, `500`, `503` từ `HttpError`, `APIError`, `httpx`, `aiohttp`.
+     - **Raw JSON Payload (Đã che khóa mật):** Hiển thị nguyên văn phản hồi JSON từ máy chủ đối tác sau khi đã lọc sạch mọi chuỗi token/key qua `redact_secrets()`.
+     - **Chẩn đoán & Hướng xử lý tiếng Việt:** Tự động phân loại lỗi và chỉ rõ biến `.env` hoặc thao tác cần sửa.
+     - **3 Nút hành động trực tiếp trên thẻ lỗi đỏ (`DiagnosticActionView`):**
+       - `[ 🔄 Thử lại (Retry) ]`: Chạy lại ngay lập tức tiến trình vừa lỗi.
+       - `[ 🔍 Chạy Chẩn Đoán /check-apis ]`: Chạy kiểm tra sức khỏe tổng thể ngay tại chỗ.
+       - `[ 📋 Xem Log Traceback ]`: Mở xem toàn bộ ngăn xếp lỗi Python ở chế độ riêng tư (`ephemeral`).
+  3. **Kiểm tra trực tiếp `/check-apis`:** Ping thời gian thực 6 dịch vụ (`SQLite DB + checkpoints.db`, `Gemini LLM`, `Pixabay API`, `Edge-TTS`, `Google Drive API`, `YouTube API & Quota`), đo độ trễ mili-giây (`ms`) và mã HTTP cho từng đầu mối kèm nút `[ 🔄 Kiểm tra lại ]`.
+
+
+================================================================================
+## SECTION 4: BẢNG TRA CỨU CÁC LỆNH SLASH COMMANDS (COMMAND REFERENCE)
+================================================================================
+
+### 4.1. Bảng Tổng Hợp Nhanh (13 Slash Commands)
+
+| STT | Lệnh Slash | Tham số chính | Quyền hiển thị | Tóm tắt chức năng |
+| :-: | :--- | :--- | :---: | :--- |
+| 1 | `/make-vid` | `topic`, `[format]`, `[notes]` | Công khai (Thread) | Tạo video nháp cục bộ 5 bước & gửi thẳng file `.mp4` vào Thread để duyệt |
+| 2 | `/schedule-vid` | `job_id`, `publish_at`, `[title]`, `[description]` | Công khai | Đẩy video đã `APPROVED` lên YouTube hẹn giờ + ảnh bìa `thumbnail.jpg` |
+| 3 | `/schedule-setup` | `channel`, `preferred_days`, `preferred_hours`, `min_gap` | Công khai | Thiết lập ngày/khung giờ vàng ưu tiên & khoảng cách chống trùng lịch |
+| 4 | `/schedule-list` | _(không có)_ | Riêng tư (Ephemeral) | Xem lịch video sắp xuất bản trên YouTube & 3 khung giờ trống kế tiếp |
+| 5 | `/suggest-ideas` | `[count: 1-4]`, `[focus]` | Công khai | Đề xuất ý tưởng mới chống trùng 100% kèm nút `🎬 Tạo` & `🔄 Tạo lại` |
+| 6 | `/check-apis` | _(không có)_ | Công khai | Kiểm tra sức khỏe thời gian thực 6 API kèm mã HTTP và độ trễ `ms` |
+| 7 | `/channel-add` | `[niche]`, `[default_format]` | Riêng tư (Ephemeral) | Mở phiên OAuth `localhost:8080` liên kết kênh YouTube + Google Drive |
+| 8 | `/channel-list` | _(không có)_ | Riêng tư (Ephemeral) | Liệt kê tất cả kênh YouTube đã kết nối, số sub, ID Drive và lịch ưu tiên |
+| 9 | `/sync-yt` | `[channel]` | Công khai | Đồng bộ thủ công thông tin kênh, 30 video, lượt xem & lịch hẹn từ YouTube |
+| 10 | `/job-status` | `[job_id]` | Riêng tư (Ephemeral) | Tra cứu trạng thái, thông số Auto QA, số lần sửa, link Drive & audit log |
+| 11 | `/quota-status` | _(không có)_ | Riêng tư (Ephemeral) | Xem biểu đồ hạn mức YouTube API đã dùng trong ngày (Quota Guard 9,000) |
+| 12 | `/cancel-job` | `job_id` | Công khai | Hủy bỏ một job chưa xuất bản và xóa sạch file nháp trong `/sdcard` |
+| 13 | `/ping` | _(không có)_ | Riêng tư (Ephemeral) | Kiểm tra độ trễ WebSocket Discord, phiên bản Python/ARM64 & Scheduler |
+
+---
+
+### 4.2. Đặc Tả Kỹ Thuật Chi Tiết Từng Lệnh
+
+#### 1) `/make-vid`
+- **Cú pháp:** `/make-vid topic:<str> [format: SHORTS | LONG_FORM] [notes:<str>]`
+- **Tham số:**
+  - `topic` *(bắt buộc)*: Chủ đề hoặc tiêu đề ý tưởng video.
+  - `format` *(tùy chọn, mặc định `SHORTS`)*: `SHORTS` (dọc `9:16`, `720x1280`, `<= 59s`) hoặc `LONG_FORM` (ngang `16:9`, `1280x720`).
+  - `notes` *(tùy chọn)*: Ghi chú bổ sung về giọng điệu, ngôn ngữ, thông điệp.
+- **Logic nội bộ:** Gọi `defer()` tức thì ➔ Kiểm tra kênh hoạt động ➔ Tạo bản ghi `video_jobs` (`RUNNING`) & mở Thread `🎬 [vid_xxxxxx]` ➔ Chạy `VideoPipeline.run()` qua khóa `Semaphore(1)` + `termux-wake-lock` + LangGraph `checkpoints.db` ➔ Tự sửa 1 vòng nếu Auto QA chưa đạt ➔ Cập nhật `AWAITING_APPROVAL` (**không** tải lên Drive).
+- **Phản hồi kỳ vọng:** Thanh tiến độ 5 bước cập nhật trực tiếp trong Thread, tiếp theo là tệp `.mp4` đính kèm xem ngay trên điện thoại và thẻ Embed thông số QA kèm 3 nút (`Phê duyệt & Tải lên Drive`, `Yêu cầu sửa`, `Hủy bỏ`).
+- **Xử lý lỗi:** Bắt mọi ngoại lệ ở từng Stage, chuyển trạng thái job sang `FAILED` và hiển thị thẻ Embed chẩn đoán đỏ kèm nút `[ 🔄 Thử lại ]` cho phép chạy lại ngay trong Thread.
+
+#### 2) `/schedule-vid`
+- **Cú pháp:** `/schedule-vid job_id:<str> publish_at:<str> [title:<str>] [description:<str>]`
+- **Tham số:**
+  - `job_id` *(bắt buộc)*: Mã job ở trạng thái `APPROVED` (ví dụ: `vid_a1b2c3`).
+  - `publish_at` *(bắt buộc)*: Chuỗi `'YYYY-MM-DD HH:MM'` (giờ địa phương máy), chuẩn ISO-8601, hoặc từ khóa `'auto'` để hệ thống tự chọn khung giờ trống kế tiếp.
+  - `title`, `description` *(tùy chọn)*: Ghi đè tiêu đề/mô tả mặc định của kịch bản.
+- **Logic nội bộ:** Gọi `defer()` ➔ Kiểm tra `state == 'APPROVED'` ➔ Quy đổi `publish_at` sang UTC và đối chiếu khoảng cách `min_gap_hours` qua `validate_slot_gap()` ➔ Kiểm tra `Quota Guard` (`+1,650 units <= 9,000`) ➔ Chạy Resumable Upload `videos.insert` (`private` + `publishAt`) + `thumbnails.set` ➔ Cập nhật `publish_schedules` & `video_jobs` sang `SCHEDULED`.
+- **Phản hồi kỳ vọng:** Thông báo xác nhận kèm mốc thời gian tương đối của Discord (`<t:unix:F>`), trạng thái thumbnail, link YouTube Studio và link `youtu.be`.
+- **Xử lý lỗi:** Chặn sớm nếu chưa duyệt lên Drive hoặc trùng khoảng cách giờ (kèm gợi ý khung giờ hợp lệ gần nhất); nếu API YouTube lỗi sẽ lưu `last_error` vào `publish_schedules` và trả thẻ chẩn đoán đỏ.
+
+#### 3) `/schedule-setup`
+- **Cú pháp:** `/schedule-setup channel:<str> preferred_days:<str> preferred_hours:<str> min_gap:<int>`
+- **Tham số:**
+  - `channel` *(bắt buộc)*: ID kênh trong DB (`1`), tên kênh, hoặc `default`.
+  - `preferred_days` *(bắt buộc)*: Chuỗi ngày ưu tiên (`MON,WED,FRI` hoặc `["MON","WED","FRI"]`).
+  - `preferred_hours` *(bắt buộc)*: Khung giờ 24h (`19:00,20:30` hoặc `["19:00","20:30"]`).
+  - `min_gap` *(bắt buộc)*: Số giờ cách nhau tối thiểu giữa 2 video (`1` đến `168`).
+- **Logic nội bộ:** Gọi `defer()` ➔ Kiểm tra hợp lệ mã thứ (`MON`–`SUN`) và biểu thức chính quy `HH:MM` ➔ Lưu JSON vào `channels.schedule_policy_json` ➔ Gọi `calculate_next_slots()` tính thử 3 mốc sắp tới.
+- **Phản hồi kỳ vọng:** Tin nhắn xác nhận thông số đã lưu cùng 3 khung giờ trống tiếp theo.
+- **Xử lý lỗi:** Báo rõ giá trị ngày/giờ sai định dạng để người dùng nhập lại.
+
+#### 4) `/schedule-list`
+- **Cú pháp:** `/schedule-list`
+- **Logic nội bộ:** Gọi `defer(ephemeral=True)` ➔ Kết nối bảng `publish_schedules`, `video_jobs`, `channels` lấy 15 lịch hẹn sắp tới cùng 3 khung giờ trống gợi ý từ `slot_calculator.py`.
+- **Phản hồi kỳ vọng:** Thẻ Embed liệt kê chính sách lịch của kênh và danh sách các video chờ công chiếu kèm link mở thẳng YouTube Studio.
+
+#### 5) `/suggest-ideas`
+- **Cú pháp:** `/suggest-ideas [count: 1..4] [focus:<str>]`
+- **Tham số:**
+  - `count` *(tùy chọn, mặc định `4`)*: Số lượng ý tưởng cần sinh (`1` đến `4`).
+  - `focus` *(tùy chọn)*: Chủ đề ngách muốn AI tập trung khai thác.
+- **Logic nội bộ:** Gọi `defer()` tức thì ➔ Truy vấn 50 video gần nhất từ `youtube_videos` (`SELECT title, tags_json ... LIMIT 50`) + lịch sử `video_jobs` + bộ nhớ đệm các ý tưởng vừa đề xuất ➔ Gửi prompt chiến lược ép AI chia thành 4 góc nhìn khác biệt hoàn toàn ➔ Trả về `IdeasView` gồm các nút `[ 🎬 Tạo #1..#4 ]` và `[ 🔄 Tạo lại (Regenerate) ]` (`custom_id="regenerate_ideas"`). Khi bấm `Regenerate`, Bot gọi `defer()`, gộp nhóm ý tưởng cũ vào danh sách loại trừ và cập nhật thẻ Embed tại chỗ với 4 ý tưởng mới.
+- **Xử lý lỗi:** Nếu LLM quá tải hoặc lỗi khóa, hiển thị thẻ chẩn đoán đỏ kèm nút kiểm tra `/check-apis`.
+
+#### 6) `/check-apis`
+- **Cú pháp:** `/check-apis`
+- **Logic nội bộ:** Gọi `defer()` ➔ Thực thi `run_full_api_diagnostics()` kiểm tra trực tiếp 6 đầu mối (`SQLite DB`, `Gemini LLM`, `Pixabay API`, `Edge-TTS`, `Google Drive API`, `YouTube API & Quota`) ➔ Đo thời gian phản hồi (`ms`) và mã HTTP thực tế.
+- **Phản hồi kỳ vọng:** Thẻ Embed báo cáo tổng quan `X/6 dịch vụ hoạt động tốt` với biểu tượng `🟢 PASS` / `🔴 FAIL`, mã HTTP, độ trễ và nút `[ 🔄 Kiểm tra lại (/check-apis) ]`.
+
+#### 7) `/channel-add`
+- **Cú pháp:** `/channel-add [niche:<str>] [default_format: shorts | landscape]`
+- **Logic nội bộ:** Gọi `defer(ephemeral=True)` ➔ Kiểm tra `client_secret.json` & `FERNET_MASTER_KEY` ➔ Mở cổng `http://localhost:8080/oauth/callback` trong 300 giây chờ trình duyệt xác thực ➔ Mã hóa token Fernet và lưu kênh vào SQLite.
+- **Phản hồi kỳ vọng:** Tin nhắn ẩn chứa đường dẫn đăng nhập Google và tin nhắn báo thành công ngay sau khi hoàn tất cấp quyền trên trình duyệt.
+
+#### 8) `/channel-list`
+- **Cú pháp:** `/channel-list`
+- **Logic nội bộ:** Gọi `defer(ephemeral=True)` ➔ Đọc toàn bộ bảng `channels`, giải nén `media_preset_json` và `schedule_policy_json`.
+- **Phản hồi kỳ vọng:** Thẻ Embed liệt kê từng kênh với DB ID, YouTube Channel ID, Handle, số Subscribers/Videos, ID thư mục Google Drive, chính sách lịch đăng và thời điểm đồng bộ gần nhất.
+
+#### 9) `/sync-yt`
+- **Cú pháp:** `/sync-yt [channel:<str>]`
+- **Logic nội bộ:** Gọi `defer()` ➔ Chạy `YouTubeClient.full_channel_sync(max_results=30)` gọi `channels.list`, `playlistItems.list` và `videos.list` (tốn tổng cộng chỉ `3 quota units`) để làm mới toàn bộ số liệu kênh, lượt xem, thời lượng giây và trạng thái lịch hẹn vào `youtube_videos`.
+- **Phản hồi kỳ vọng:** Thẻ Embed xanh tóm tắt số sub, tổng số video đã lưu và top 5 video mới nhất kèm lượt xem.
+
+#### 10) `/job-status`
+- **Cú pháp:** `/job-status [job_id:<str>]`
+- **Logic nội bộ:** Gọi `defer(ephemeral=True)` ➔ Nếu bỏ trống `job_id`, liệt kê 8 jobs gần nhất; nếu truyền `job_id`, dựng thẻ chi tiết gồm thông số Auto QA, số lần sửa (`auto_rev_count` / `human_rev_count`), liên kết từng tệp trên Google Drive và 4 dòng `audit_logs` mới nhất.
+
+#### 11) `/quota-status`
+- **Cú pháp:** `/quota-status`
+- **Logic nội bộ:** Gọi `defer(ephemeral=True)` ➔ Đọc `daily_quota` theo ngày UTC hiện tại, tính phần trăm so với ngưỡng bảo vệ **Quota Guard (`9,000 units`)** và ước tính số lượt tải video còn lại (`remaining // 1650`).
+- **Phản hồi kỳ vọng:** Thẻ Embed thanh tiến trình trực quan `[████░░░░░░░░░░░░]` đổi màu Xanh / Cam / Đỏ theo mức tiêu thụ.
+
+#### 12) `/cancel-job`
+- **Cú pháp:** `/cancel-job job_id:<str>`
+- **Logic nội bộ:** Gọi `defer()` ➔ Chặn nếu job đã `SCHEDULED` trên YouTube ➔ Xóa toàn bộ thư mục nháp `/sdcard/YT_Agent/tmp/{job_id}_v*`, xóa lịch treo trong `publish_schedules`, cập nhật `video_jobs.state = 'CANCELLED'` và báo chéo vào Thread của job.
+
+#### 13) `/ping`
+- **Cú pháp:** `/ping`
+- **Logic nội bộ:** Gọi `defer(ephemeral=True)` ➔ Đo độ trễ cổng Discord, kiểm tra tình trạng 5 bảng SQLite + `checkpoints.db`, trạng thái `AsyncIOScheduler` và đường dẫn nháp `/sdcard/YT_Agent/tmp`.
+
+
+================================================================================
+## SECTION 5: SƠ ĐỒ CƠ SỞ DỮ LIỆU (SQLITE DB SCHEMA)
+================================================================================
+
+Hệ thống sử dụng 2 tệp SQLite riêng biệt đặt trong `/root/yt-agent-mobile/data/`:
+1. **`data/agent.db`**: Lưu trữ toàn bộ dữ liệu nghiệp vụ với 5 bảng chuẩn dưới đây.
+2. **`data/checkpoints.db`**: Được quản lý tự động bởi `langgraph.checkpoint.sqlite.aio.AsyncSqliteSaver` để lưu trạng thái đồ thị `VideoPipeline` theo khóa `thread_id = "{job_id}:v{version}"`.
+
+### 5.1. Sơ đồ Quan hệ Thực thể (Entity Relationship)
+```text
++-------------------+       1 : N       +----------------------+
+|     channels      |------------------>|    youtube_videos    |
+| (PK: id)          |                   | (PK: youtube_video_id|
++---------+---------+                   |  FK: channel_id)     |
+          |                             +----------------------+
+          | 1 : N
+          v
++-------------------+       1 : 1       +----------------------+
+|    video_jobs     |------------------>|  publish_schedules   |
+| (PK: id)          |                   | (PK/FK: job_id       |
+| (FK: channel_id)  |                   |  FK: channel_id)     |
++-------------------+                   +----------------------+
+
++-------------------+
+|    daily_quota    |   (Độc lập theo ngày UTC: PK date 'YYYY-MM-DD')
++-------------------+
+```
+
+### 5.2. Định nghĩa DDL Chi tiết của 5 Bảng trong `data/agent.db`
+
+#### Bảng 1: `channels` (Danh sách kênh YouTube & Token OAuth mã hóa)
+```sql
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    youtube_channel_id TEXT NOT NULL UNIQUE,      -- VD: 'UCfJWAAaa4aHXGQLV8F2xFVg'
+    name TEXT NOT NULL,                           -- Tên hiển thị của kênh YouTube
+    encrypted_oauth_token TEXT NOT NULL,          -- Chuỗi Fernet mã hóa toàn bộ OAuth JSON
+    discord_channel_id TEXT,                      -- Kênh Discord gắn kết thông báo
+    schedule_policy_json TEXT NOT NULL DEFAULT '{}',
+        -- JSON: {"preferred_days": ["MON","WED","FRI"], "preferred_hours": ["19:00"], "min_gap_hours": 18}
+    media_preset_json TEXT NOT NULL DEFAULT '{}',
+        -- JSON: {"gdrive_folder_id": "...", "channel_handle": "@...", "niche": "...",
+        --        "default_language": "en", "default_format": "shorts", "subscriber_count": 287,
+        --        "video_count": 9, "is_active": 1}
+    last_synced_at TEXT                           -- ISO-8601 UTC timestamp lần sync gần nhất
+);
+```
+
+#### Bảng 2: `youtube_videos` (Lịch sử video trên kênh dùng chống trùng lặp & thống kê)
+```sql
+CREATE TABLE IF NOT EXISTS youtube_videos (
+    youtube_video_id TEXT PRIMARY KEY,            -- Mã video 11 ký tự của YouTube
+    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,                          -- Tiêu đề video (dùng lọc trùng cho LLM)
+    tags_json TEXT NOT NULL DEFAULT '[]',         -- Mảng JSON các thẻ tag
+    privacy_status TEXT NOT NULL DEFAULT 'private', -- 'public' | 'private' | 'unlisted'
+    published_at TEXT,                            -- Thời điểm xuất bản ISO-8601 UTC
+    scheduled_publish_at TEXT,                    -- Mốc hẹn giờ công chiếu (nếu còn private)
+    duration_sec INTEGER NOT NULL DEFAULT 0,      -- Thời lượng tính bằng giây
+    views INTEGER NOT NULL DEFAULT 0,             -- Số lượt xem đồng bộ từ YouTube
+    synced_at TEXT                                -- Thời điểm cập nhật bản ghi gần nhất
+);
+CREATE INDEX IF NOT EXISTS idx_youtube_videos_channel ON youtube_videos(channel_id);
+```
+
+#### Bảng 3: `video_jobs` (Quản lý vòng đời từng tiến trình sản xuất & duyệt video)
+```sql
+CREATE TABLE IF NOT EXISTS video_jobs (
+    id TEXT PRIMARY KEY,                          -- Mã job: 'vid_xxxxxx'
+    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    discord_thread_id TEXT,                       -- ID Thread Discord riêng của job
+    state TEXT NOT NULL DEFAULT 'CREATED',
+        -- Vòng đời: CREATED -> RUNNING -> AWAITING_APPROVAL -> APPROVED -> SCHEDULED
+        -- (Các nhánh rẽ: FAILED, CANCELLED)
+    format TEXT NOT NULL DEFAULT 'SHORTS',        -- 'SHORTS' (9:16) | 'LONG_FORM' (16:9)
+    request_json TEXT NOT NULL DEFAULT '{}',
+        -- JSON chứa: topic, notes, storyboard, qa_report, stock_summary, revision_history[]
+    current_version INTEGER NOT NULL DEFAULT 1,   -- Phiên bản hiện tại (tăng khi Yêu cầu sửa)
+    auto_rev_count INTEGER NOT NULL DEFAULT 0,    -- Số lần Auto QA tự động dựng lại
+    human_rev_count INTEGER NOT NULL DEFAULT 0,   -- Số lần người dùng bấm [✏️ Yêu cầu sửa]
+    local_paths_json TEXT NOT NULL DEFAULT '{}',
+        -- JSON chứa đường dẫn cục bộ: video, discord_video, thumbnail, subtitles, storyboard
+    gdrive_links_json TEXT NOT NULL DEFAULT '{}',
+        -- JSON chứa: root_folder_id, folder_id, folder_link, files.{video,thumbnail,subtitles,storyboard}
+    audit_logs_json TEXT NOT NULL DEFAULT '[]',
+        -- Mảng JSON lưu vết mọi sự kiện kèm timestamp UTC & số phiên bản
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_video_jobs_channel_state ON video_jobs(channel_id, state);
+```
+
+#### Bảng 4: `publish_schedules` (Quản lý hàng đợi & xác minh hẹn giờ YouTube)
+```sql
+CREATE TABLE IF NOT EXISTS publish_schedules (
+    job_id TEXT PRIMARY KEY REFERENCES video_jobs(id) ON DELETE CASCADE,
+    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    publish_at TEXT NOT NULL,                     -- Thời điểm hẹn công chiếu chuẩn ISO-8601 UTC
+    youtube_video_id TEXT,                        -- Video ID trả về sau khi videos.insert thành công
+    upload_status TEXT NOT NULL DEFAULT 'PENDING',-- 'PENDING' | 'UPLOADING' | 'SCHEDULED' | 'PUBLISHED' | 'FAILED'
+    verify_status TEXT NOT NULL DEFAULT 'PENDING',-- 'PENDING' | 'VERIFIED' | 'PUBLISHED' | 'FAILED'
+    quota_date TEXT,                              -- Ngày tính hạn mức YYYY-MM-DD
+    last_error TEXT                               -- Chi tiết lỗi gần nhất nếu tải lên thất bại
+);
+CREATE INDEX IF NOT EXISTS idx_publish_schedules_publish_at ON publish_schedules(publish_at);
+```
+
+#### Bảng 5: `daily_quota` (Theo dõi hạn mức YouTube Data API v3 hàng ngày)
+```sql
+CREATE TABLE IF NOT EXISTS daily_quota (
+    date TEXT PRIMARY KEY,                        -- Ngày UTC 'YYYY-MM-DD'
+    units_used INTEGER NOT NULL DEFAULT 0         -- Tổng số quota units đã tiêu thụ trong ngày
+);
+```
+
+
+================================================================================
+## SECTION 6: HƯỚNG DẪN XỬ LÝ LỖI API & VẬN HÀNH (TROUBLESHOOTING GUIDE)
+================================================================================
+
+### 6.1. Cơ chế Chống Timeout 3 Giây của Discord (`InteractionResponded / Unknown Interaction`)
+- **Nguyên nhân gốc rễ:** Discord bắt buộc mọi Slash Command và sự kiện bấm Button/Modal phải gửi tín hiệu xác nhận đầu tiên trong vòng **3.0 giây**. Trên điện thoại Android, khi màn hình tắt (chế độ ngủ Doze) hoặc mạng 4G chuyển trạm, việc gọi LLM hay đọc DB trước khi xác nhận sẽ khiến Discord báo đỏ *"Ứng dụng không phản hồi kịp thời"*.
+- **Giải pháp đã tích hợp cứng trong `src/bot.py`:**
+  - Mọi hàm xử lý lệnh và nút bấm đều gọi `await interaction.response.defer(...)` ngay ở **dòng đầu tiên** (mất `< 50ms`), trước cả khi truy vấn SQLite hay khởi tạo client API.
+  - Mọi kết quả sau đó đều được gửi/cập nhật an toàn qua `await interaction.followup.send(...)` hoặc `await interaction.edit_original_response(...)` (có hiệu lực kéo dài tới **15 phút**).
+
+### 6.2. Xử lý Lỗi `401 Unauthorized` / `API_KEY_INVALID` / `invalid_grant`
+- **Triệu chứng trên thẻ chẩn đoán đỏ:** `HTTP Status Code: 401`.
+- **Cách khắc phục theo từng dịch vụ:**
+  - **Gemini / OpenAI / Pixabay / Pexels:** Mở tệp `/root/yt-agent-mobile/.env`, kiểm tra khóa `GEMINI_API_KEY` hoặc `PIXABAY_API_KEY` xem có bị thừa khoảng trắng hoặc hết hạn không, sau đó khởi động lại `python run.py` và gõ `/check-apis`.
+  - **Google OAuth (YouTube / Google Drive `invalid_grant`):** Xảy ra khi ứng dụng Google Cloud OAuth Consent Screen đang ở chế độ **Testing** (token thử nghiệm hết hạn sau 7 ngày) hoặc người dùng đổi mật khẩu Google.
+    - *Khắc phục nhanh:* Gõ lại `/channel-add` trên Discord và bấm chấp nhận lại trên trình duyệt điện thoại (mất 15 giây, dữ liệu kênh cũ trong DB được giữ nguyên).
+    - *Khắc phục vĩnh viễn:* Trong Google Cloud Console ➔ **OAuth consent screen**, chuyển trạng thái xuất bản sang **In production** để `refresh_token` không bị hết hạn 7 ngày.
+
+### 6.3. Xử lý Lỗi `403 Forbidden` / `Quota Exceeded` / Lỗi Thumbnail Kênh Mới
+- **Trường hợp 1 — Vượt hạn mức YouTube Data API v3 (`quotaExceeded` / Quota Guard):**
+  - Mặc định mỗi dự án Google Cloud được cấp `10,000 units/ngày` (làm mới vào `00:00 giờ Thái Bình Dương - PT`, tức `14:00` hoặc `15:00` chiều giờ Việt Nam). Mỗi lệnh `/schedule-vid` tiêu tốn khoảng `1,650 units` (~5 video/ngày).
+  - Gõ `/quota-status` để kiểm tra. Chờ sang kỳ reset hạn mức ngày tiếp theo rồi chạy lại `/schedule-vid`.
+- **Trường hợp 2 — Chưa bật API trong Google Cloud Console (`SERVICE_DISABLED`):**
+  - Mở Google Cloud Console ➔ **APIs & Services ➔ Library** và đảm bảo cả **YouTube Data API v3** lẫn **Google Drive API** đều đã ở trạng thái **Enabled**.
+- **Trường hợp 3 — Lỗi `403` riêng ở bước tải `thumbnail.jpg`:**
+  - Kênh YouTube mới chưa xác minh số điện thoại trong YouTube Studio sẽ không được phép đặt ảnh thu nhỏ tùy chỉnh qua API. Hệ thống đã tự động bắt riêng lỗi này: **video vẫn được tải lên và hẹn giờ thành công 100%**, đồng thời dòng `Thumbnail` sẽ ghi chú nhắc bạn xác minh số điện thoại tại `studio.youtube.com` -> Settings -> Channel -> Feature eligibility.
+
+### 6.4. Xử lý Lỗi `429 Too Many Requests` / Chặn Cloudflare trên Pixabay
+- **Triệu chứng:** Khi gọi tìm clip liên tiếp hoặc dùng mạng di động có IP chia sẻ (CGNAT), `pixabay.com/api/videos/` đôi khi trả về `HTTP 429` hoặc trang kiểm tra Cloudflare.
+- **Cách hệ thống tự bảo vệ:**
+  - Trong `/make-vid`, mạch ngắt tự động (`circuit_open`) trong `Stage 3` sẽ chuyển ngay sang dựng nền chuyển động **FFmpeg Ken Burns** cho các cảnh còn lại để video vẫn xuất xưởng mượt mà, đúng hạn.
+- **Cách tối ưu thêm nếu gặp thường xuyên:**
+  - Đổi kết nối Wi-Fi / bật tắt chế độ máy bay trên điện thoại để nhận IP 4G mới, **hoặc** đăng ký một khóa miễn phí tại `pexels.com/api`, điền vào `PEXELS_API_KEY=` và đổi `STOCK_PROVIDER=pexels` trong `.env` (API của Pexels không bị tường lửa Cloudflare chặn như Pixabay).
+
+### 6.5. Xử lý Mất Mạng / `Timeout` & Chế Độ Tiết Kiệm Pin Android (Doze Mode)
+- **Tối ưu cấu hình Android bắt buộc khi chạy 24/7 trên điện thoại:**
+  1. Vào **Cài đặt Android ➔ Ứng dụng ➔ Termux ➔ Pin (Battery)** ➔ Chọn **Không hạn chế (Unrestricted)** để hệ điều hành không đóng băng socket mạng khi tắt màn hình.
+  2. Trên thanh thông báo của Termux, bấm **Acquire Wakelock** để giữ kết nối Wi-Fi/4G luôn thông suốt cho Discord Gateway.
+- **Khi rớt mạng giữa chừng lúc đang dựng video:**
+  - Nhờ `DiagnosticActionView`, bạn chỉ cần bật lại mạng và bấm trực tiếp nút **`[ 🔄 Thử lại (Retry) ]`** ngay trên thẻ báo lỗi màu đỏ trong Thread Discord mà không cần gõ lại lệnh `/make-vid`.
+
+### 6.6. Quy trình Vận hành Chuẩn Hàng Ngày (Standard Operating Procedure)
+```bash
+# 1. Mở Termux (hoặc đăng nhập vào Ubuntu PRoot) và di chuyển tới thư mục dự án
+cd /root/yt-agent-mobile
+source .venv/bin/activate
+
+# 2. Kiểm tra sức khỏe toàn bộ 7 thành phần hạ tầng từ dòng lệnh
+python scripts/test_connections.py
+
+# 3. Khởi chạy tiến trình hợp nhất (Discord Bot + Background AsyncIOScheduler)
+python run.py
+```
+Sau khi dòng chữ `Discord Bot online as Yt_agent` xuất hiện, mọi thao tác hàng ngày đều thực hiện hoàn toàn ngay trên ứng dụng **Discord** của điện thoại:
+1. Gõ `/check-apis` hoặc `/quota-status` kiểm tra hệ thống đầu ngày.
+2. Gõ `/suggest-ideas` để nhận 4 ý tưởng mới (bấm `🔄 Tạo lại` nếu muốn đổi góc nhìn khác).
+3. Bấm `🎬 Tạo #X` (hoặc gõ `/make-vid`), chờ ~45–90 giây và xem trực tiếp bản nháp `.mp4` ngay trong Thread.
+4. Bấm `✏️ Yêu cầu sửa` nếu cần tinh chỉnh, hoặc bấm `✓ Phê duyệt & Tải lên Drive` khi đã ưng ý.
+5. Gõ `/schedule-vid job_id:vid_xxxxxx publish_at:auto` để tự động lên lịch phát hành vào khung giờ vàng trống tiếp theo trên YouTube!
+
+================================================================================
+         HẾT TÀI LIỆU — YOUTUBE VIDEO AUTOMATION AGENT (MOBILE-LITE v1.1)
+================================================================================
