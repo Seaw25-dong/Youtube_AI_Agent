@@ -32,24 +32,24 @@ flowchart TD
     B --> C["LangGraph StateGraph (data/checkpoints.db)"]
 
     subgraph Pipeline["VideoPipeline (Semaphore(1) + Termux Wake-Lock)"]
-        C --> S1["Stage 1: LLM Storyboard (Gemini / OpenAI)\nLoại trừ tiêu đề trùng trong youtube_videos"]
-        S1 --> S2["Stage 2: Edge-TTS / ElevenLabs\nThu âm từng cảnh + tạo phụ đề .srt chính xác"]
-        S2 --> S3["Stage 3: Stock Sourcing (Pixabay / Pexels)\nFallback tự động: FFmpeg Ken Burns Zoom/Pan"]
-        S3 --> S4["Stage 4: FFmpeg Render\nBGM Sidechain Auto-Ducking (-20dB) + Chuẩn -14 LUFS\nBurn-in Safe Subtitles + Xuất thumbnail.jpg"]
-        S4 --> S5["Stage 5: Auto QA (ffprobe + ebur128)\nKiểm tra H.264/AAC, Shorts <= 59s, LUFS, Silence"]
+        C --> S1["Stage 1: LLM Storyboard (Gemini / OpenAI) - Loại trừ video trùng"]
+        S1 --> S2["Stage 2: Edge-TTS / ElevenLabs - Thu âm từng cảnh & tạo .srt"]
+        S2 --> S3["Stage 3: Stock Pixabay / Pexels (Fallback: FFmpeg Ken Burns)"]
+        S3 --> S4["Stage 4: FFmpeg Render (-20dB Auto-Ducking, -14 LUFS, Safe Subtitles, Thumbnail)"]
+        S4 --> S5["Stage 5: Auto QA (ffprobe + ebur128: H.264/AAC, Shorts <= 59s, LUFS)"]
     end
 
-    S5 --> D["Gửi trực tiếp file .mp4 vào Discord Thread\nTrạng thái: AWAITING_APPROVAL (Chưa lên Drive)"]
+    S5 --> D["Gửi trực tiếp file .mp4 vào Discord Thread (AWAITING_APPROVAL - Chưa lên Drive)"]
     D --> E{"Người dùng bấm nút duyệt"}
 
-    E -- "✓ Phê duyệt & Tải lên Drive" --> F["Tải video.mp4, thumbnail.jpg, subtitles.srt,\nstoryboard.json lên Google Drive (YT_Agent/job_id)\nTrạng thái: APPROVED + Gợi ý khung giờ trống"]
-    E -- "✏️ Yêu cầu sửa" --> G["Mở Modal nhập góp ý -> Tăng human_rev_count\nDựng lại phiên bản v+1 ngay trong Thread"]
+    E -- "✓ Phê duyệt & Tải lên Drive" --> F["Tải video.mp4, thumbnail.jpg, subtitles.srt, storyboard.json lên Drive (APPROVED)"]
+    E -- "✏️ Yêu cầu sửa" --> G["Mở Modal nhập góp ý -> Tăng human_rev_count & dựng lại v+1"]
     G --> C
     E -- "✖ Hủy bỏ" --> H["Đánh dấu CANCELLED"]
 
     F --> I["Discord: /schedule-vid job_id publish_at"]
-    I --> J["Kiểm tra APPROVED + Quota Guard (<= 9,000) + Slot Gap\nResumable Upload lên YouTube (private + publishAt + thumbnail)\nTrạng thái: SCHEDULED"]
-    J --> K["Background AsyncIOScheduler\nXác minh video lên PUBLIC đúng giờ & tự dọn file tạm >24h"]
+    I --> J["Kiểm tra APPROVED + Quota Guard + Slot Gap -> Resumable Upload YouTube (SCHEDULED)"]
+    J --> K["Background AsyncIOScheduler: Xác minh video lên PUBLIC & dọn file tạm >24h"]
 ```
 
 ### 2. Chi tiết 8 Workflow trong hệ thống
