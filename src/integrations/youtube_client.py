@@ -731,8 +731,8 @@ class YouTubeClient:
         allowed, quota_info = await self.db.check_quota_guard(estimated_cost)
         if not allowed:
             raise YouTubeQuotaExceededError(
-                f"Quota Guard blocked upload: {quota_info['units_used']}/{DAILY_QUOTA_GUARD_LIMIT} "
-                f"units used today (upload requires ~{estimated_cost} units)."
+                f"Quota Guard blocked upload: {quota_info['units_used']}/{quota_info['guard_limit']} "
+                f"units used in PT period {quota_info['date']} (upload requires ~{estimated_cost} units)."
             )
 
         creds, resolved_channel_id = await self._resolve_credentials()

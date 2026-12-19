@@ -18,9 +18,10 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional, Union
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -29,7 +30,7 @@ from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-DAILY_QUOTA_GUARD_LIMIT = 9000
+DAILY_QUOTA_GUARD_LIMIT = 9600
 YOUTUBE_HARD_QUOTA_LIMIT = 10000
 
 REQUIRED_TABLES: tuple[str, ...] = (
@@ -303,6 +304,30 @@ def utc_now_iso() -> str:
 def today_utc_date() -> str:
     """Return current UTC date string YYYY-MM-DD."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _resolve_youtube_quota_zone(tz_name: Optional[str] = None) -> ZoneInfo:
+    raw = (tz_name or get_settings().youtube_quota_timezone or "America/Los_Angeles").strip()
+    try:
+        return ZoneInfo(raw)
+    except Exception:
+        return ZoneInfo("America/Los_Angeles")
+
+
+def today_youtube_quota_date(tz_name: Optional[str] = None) -> str:
+    """Return current YYYY-MM-DD date in Google's YouTube quota clock (`America/Los_Angeles`)."""
+    pt_tz = _resolve_youtube_quota_zone(tz_name)
+    return datetime.now(pt_tz).strftime("%Y-%m-%d")
+
+
+def next_youtube_quota_reset_utc(tz_name: Optional[str] = None) -> datetime:
+    """Return UTC datetime of the next 00:00 `America/Los_Angeles` YouTube quota reset."""
+    pt_tz = _resolve_youtube_quota_zone(tz_name)
+    now_pt = datetime.now(pt_tz)
+    next_midnight_pt = (now_pt + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return next_midnight_pt.astimezone(timezone.utc)
 
 
 def _safe_json_loads(raw: Optional[str], default: Any) -> Any:
@@ -1111,7 +1136,7 @@ class Database:
         youtube_studio_url: Optional[str] = None,
         status: Optional[str] = None,
     ) -> None:
-        q_date = quota_date or today_utc_date()
+        q_date = quota_date or today_youtube_quota_date()
         now = utc_now_iso()
 
         # Hydrate missing metadata automatically from video_jobs & existing publish_schedules row
@@ -2806,10 +2831,13 @@ class Database:
             await conn.commit()
 
     # ------------------------------------------------------------------
-    # Daily Quota & Quota Guard (max 9,000 units)
+    # Daily Quota & Quota Guard (America/Los_Angeles 00:00 PT Reset Clock)
     # ------------------------------------------------------------------
     async def get_daily_quota(self, quota_date: Optional[str] = None) -> dict[str, Any]:
-        day = quota_date or today_utc_date()
+        cfg = get_settings()
+        guard_limit = int(getattr(cfg, "daily_quota_guard_limit", DAILY_QUOTA_GUARD_LIMIT))
+        day = quota_date or today_youtube_quota_date(cfg.youtube_quota_timezone)
+        next_reset = next_youtube_quota_reset_utc(cfg.youtube_quota_timezone)
         async with self.connect() as conn:
             async with conn.execute(
                 "SELECT date, units_used FROM daily_quota WHERE date = ?", (day,)
@@ -2818,18 +2846,21 @@ class Database:
                 used = int(row["units_used"]) if row is not None else 0
                 return {
                     "date": day,
+                    "quota_timezone": cfg.youtube_quota_timezone,
                     "units_used": used,
-                    "guard_limit": DAILY_QUOTA_GUARD_LIMIT,
+                    "guard_limit": guard_limit,
                     "hard_limit": YOUTUBE_HARD_QUOTA_LIMIT,
-                    "remaining_guard": max(0, DAILY_QUOTA_GUARD_LIMIT - used),
+                    "remaining_guard": max(0, guard_limit - used),
+                    "next_reset_utc": next_reset.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "next_reset_unix": int(next_reset.timestamp()),
                 }
 
     async def check_quota_guard(
         self, required_units: int, quota_date: Optional[str] = None
     ) -> tuple[bool, dict[str, Any]]:
-        """Verify adding required_units will not exceed the 9,000-unit Quota Guard."""
+        """Verify adding required_units will not exceed the configured Quota Guard limit."""
         q = await self.get_daily_quota(quota_date=quota_date)
-        allowed = (q["units_used"] + required_units) <= DAILY_QUOTA_GUARD_LIMIT
+        allowed = (q["units_used"] + required_units) <= int(q["guard_limit"])
         return allowed, q
 
     async def record_quota_usage(
@@ -2840,9 +2871,9 @@ class Database:
         quota_date: Optional[str] = None,
         **_: Any,
     ) -> dict[str, Any]:
-        """Increment daily YouTube API quota units in daily_quota(date, units_used)."""
+        """Increment daily YouTube API quota units keyed by `America/Los_Angeles` PT date."""
         delta = units + youtube_units
-        day = quota_date or today_utc_date()
+        day = quota_date or today_youtube_quota_date()
         async with self.connect() as conn:
             await conn.execute(
                 """

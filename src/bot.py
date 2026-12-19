@@ -5071,14 +5071,15 @@ class YTAgentBot(commands.Bot):
                 else discord.Color(STUDIO_COLOR_RED)
             )
         )
+        reset_unix = int(q.get("next_reset_unix") or 0)
         embed = discord.Embed(
-            title=f"🛡️ YouTube API Quota Guard ({q['date']} UTC)",
+            title=f"🛡️ YouTube API Quota Guard (Kỳ PT: {q['date']})",
             description=f"`[{bar}] {pct:.1f}%`",
             color=color,
             timestamp=datetime.now(timezone.utc),
         )
         embed.add_field(
-            name="Đã dùng hôm nay",
+            name="Đã dùng trong kỳ hiện tại",
             value=f"**`{used:,}`** / `{guard:,}` units _(Trần Google: 10,000)_",
             inline=True,
         )
@@ -5087,6 +5088,12 @@ class YTAgentBot(commands.Bot):
             value=f"`{remaining:,} units` (~**{est_uploads_left}** video)",
             inline=True,
         )
+        if reset_unix > 0:
+            embed.add_field(
+                name="🔄 Mốc Reset 10,000u kế tiếp (00:00 America/Los_Angeles)",
+                value=f"<t:{reset_unix}:F> (<t:{reset_unix}:R>)",
+                inline=False,
+            )
         embed.set_footer(
             text=f"{STUDIO_FOOTER_TEXT} • videos.insert=1600 | thumbnail=50 | list=1"
         )
