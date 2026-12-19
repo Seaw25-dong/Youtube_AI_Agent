@@ -17,6 +17,7 @@ import re
 import sys
 import time
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -25,6 +26,12 @@ import discord
 
 from src.config import Settings, get_settings
 from src.db import Database, get_db
+from src.studio_utils import (
+    STUDIO_COLOR_EMERALD,
+    STUDIO_COLOR_GOLD,
+    STUDIO_COLOR_RED,
+    STUDIO_FOOTER_TEXT,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -42,6 +49,9 @@ def redact_secrets(text: Optional[str], settings: Optional[Settings] = None) -> 
         cfg.discord_bot_token,
         cfg.gemini_api_key,
         cfg.openai_api_key,
+        cfg.cloudflare_api_token,
+        cfg.cloudflare_account_id,
+        cfg.fal_key,
         cfg.pixabay_api_key,
         cfg.pexels_api_key,
         cfg.elevenlabs_api_key,
@@ -228,9 +238,39 @@ def diagnose_cause_and_solution(
     error_text: str,
     status_code: Optional[int] = None,
     raw_payload: Optional[str] = None,
+    *,
+    stage: Optional[str] = None,
+    api_name: Optional[str] = None,
+    error_type: Optional[str] = None,
 ) -> tuple[str, str]:
-    """Infer root cause and actionable fix in Vietnamese from status code & payload."""
-    combined = f"{error_text} {raw_payload or ''}".lower()
+    """Infer root cause and actionable fix in Vietnamese from service, status code & payload."""
+    combined = (
+        f"{stage or ''} {api_name or ''} {error_type or ''} {error_text} {raw_payload or ''}"
+    ).lower()
+
+    # 1. Edge-TTS / Neural Voice Synthesis errors (must precede generic 403/429/timeout checks!)
+    if any(
+        tok in combined
+        for tok in (
+            "ttsclienterror",
+            "edge-tts",
+            "edge_tts",
+            "edge tts",
+            "tts service",
+            "close code 1006",
+            "noaudioreceived",
+            "wsserverhandshakeerror",
+            "websocketerror",
+            "speech.platform.bing.com",
+            "stage 2: edge-tts",
+        )
+    ):
+        return (
+            "Kết nối WebSocket tới máy chủ giọng đọc Microsoft Edge-TTS bị ngắt hoặc bóp băng thông trên mạng 4G (`close code 1006` / `NoAudioReceived`).",
+            "1. Bấm **[ 🔄 Thử lại ]** (hệ thống đã tự chia nhỏ đoạn dài >420 ký tự, giãn nhịp `1.0s` và đổi giọng dự phòng cùng ngôn ngữ).\n"
+            "2. Nếu IP 4G hiện tại bị Microsoft giới hạn tạm thời, hãy bật **Chế độ Máy bay (Airplane Mode) trong 15 giây** rồi tắt để làm mới IP 4G.\n"
+            "3. Kiểm tra `EDGE_TTS_VOICE` trong `.env` khớp ngôn ngữ kịch bản (`en-US-ChristopherNeural` cho tiếng Anh, `vi-VN-NamMinhNeural` cho tiếng Việt).",
+        )
 
     if status_code == 401 or "401" in combined or "unauthorized" in combined or "api_key_invalid" in combined or "invalid_grant" in combined:
         return (
@@ -248,6 +288,12 @@ def diagnose_cause_and_solution(
         return (
             "Không tìm thấy tài nguyên, model AI hoặc tệp đích (`404 Not Found`).",
             "Kiểm tra lại `GEMINI_MODEL` trong `.env` (khuyên dùng `gemini-3.5-flash-lite`) hoặc kiểm tra đường dẫn file/thư mục.",
+        )
+    if status_code == 402 or "402" in combined or "free_limit" in combined:
+        return (
+            "Chạm ngưỡng giới hạn miễn phí tạm thời (`402 FREE_LIMIT` trên Pollinations).",
+            "Hệ thống đã tự động giãn nhịp `POLLINATIONS_DELAY_SEC=16.5s`. Bạn có thể cấu hình thêm "
+            "`CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` (miễn phí Workers AI FLUX) để tăng tốc gấp 10 lần.",
         )
     if status_code == 429 or "429" in combined or "rate limit" in combined or "too many requests" in combined or "cloudflare" in combined:
         return (
@@ -313,7 +359,8 @@ def format_api_error_embed(
             f"🔴 **ERROR {resolved_code or 'EXCEPTION'}**: "
             f"Hệ thống phát hiện lỗi khi gọi **{resolved_api}**."
         ),
-        color=discord.Color.red(),
+        color=discord.Color(STUDIO_COLOR_RED),
+        timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(
         name="📍 Vị trí trong Code",
@@ -351,15 +398,19 @@ def format_api_error_embed(
             inline=False,
         )
 
+    orig_type = type(diag.original_error or error).__name__
     cause, solution = diagnose_cause_and_solution(
         str(error),
         status_code=resolved_code,
         raw_payload=resolved_payload,
+        stage=stage,
+        api_name=resolved_api,
+        error_type=orig_type,
     )
     embed.add_field(name="🔍 Nguyên nhân & Chẩn đoán", value=cause, inline=False)
     embed.add_field(name="🛠️ Hướng khắc phục ngay", value=solution, inline=False)
     embed.set_footer(
-        text="Bấm [🔄 Thử lại], [🔍 Chạy Chẩn Đoán /check-apis] hoặc [📋 Xem Log Traceback]."
+        text=f"{STUDIO_FOOTER_TEXT} • Bấm [🔄 Thử lại], [🔍 /check-apis] hoặc [📋 Log Traceback]"
     )
     return embed
 
@@ -460,13 +511,13 @@ async def run_full_api_diagnostics(
             "error": redact_secrets(str(exc), cfg),
         }
 
-    # 2b. Gemini Image Model Metadata Endpoint (GET /v1beta/models/{GEMINI_IMAGE_MODEL})
+    # 2b. Multi-Provider AI Image Pipeline Health Check
     try:
         from src.integrations.image_client import ImageClient
 
         img_client = ImageClient(settings=cfg)
         img_hc = await img_client.health_check()
-        results["Gemini Image Model"] = {
+        results["AI Image Pipeline"] = {
             "status": "PASS" if img_hc["ok"] else "FAIL",
             "code": img_hc.get("code", 200 if img_hc["ok"] else 0),
             "latency": f"{img_hc.get('latency_ms', 0)}ms",
@@ -474,7 +525,7 @@ async def run_full_api_diagnostics(
             "error": "" if img_hc["ok"] else img_hc["detail"],
         }
     except Exception as exc:
-        results["Gemini Image Model"] = {
+        results["AI Image Pipeline"] = {
             "status": "FAIL",
             "code": 0,
             "latency": "0ms",
@@ -498,7 +549,13 @@ async def run_full_api_diagnostics(
                     f"&q=nature&per_page=3"
                 )
                 timeout = aiohttp.ClientTimeout(total=10)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
+                req_headers = {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    )
+                }
+                async with aiohttp.ClientSession(timeout=timeout, headers=req_headers) as session:
                     async with session.get(url) as resp:
                         body_txt = await resp.text()
                         ms = int((time.perf_counter() - t0) * 1000)
@@ -618,6 +675,38 @@ async def run_full_api_diagnostics(
             "error": redact_secrets(str(exc), cfg)[:180],
         }
 
+    # 7. Local HTTP Range Preview Server (127.0.0.1:{LOCAL_PREVIEW_PORT}/health)
+    t0 = time.perf_counter()
+    preview_health_url = f"http://127.0.0.1:{cfg.local_preview_port}/health"
+    try:
+        timeout = aiohttp.ClientTimeout(total=3.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(preview_health_url) as resp:
+                ms = int((time.perf_counter() - t0) * 1000)
+                body_txt = await resp.text()
+                if resp.status == 200:
+                    results[f"Preview Server (:{cfg.local_preview_port})"] = {
+                        "status": "PASS",
+                        "code": 200,
+                        "latency": f"{ms}ms",
+                        "detail": f"{preview_health_url} -> {body_txt.strip()}",
+                    }
+                else:
+                    results[f"Preview Server (:{cfg.local_preview_port})"] = {
+                        "status": "FAIL",
+                        "code": resp.status,
+                        "latency": f"{ms}ms",
+                        "error": f"HTTP {resp.status}: {body_txt[:120]}",
+                    }
+    except Exception as exc:
+        ms = int((time.perf_counter() - t0) * 1000)
+        results[f"Preview Server (:{cfg.local_preview_port})"] = {
+            "status": "FAIL",
+            "code": 0,
+            "latency": f"{ms}ms",
+            "error": f"{preview_health_url} unreachable ({exc})",
+        }
+
     return results
 
 
@@ -630,14 +719,19 @@ def format_diagnostics_report_embed(
     all_ok = passed == total
 
     color = (
-        discord.Color.green()
+        discord.Color(STUDIO_COLOR_EMERALD)
         if all_ok
-        else (discord.Color.orange() if passed >= total - 1 else discord.Color.red())
+        else (
+            discord.Color(STUDIO_COLOR_GOLD)
+            if passed >= total - 1
+            else discord.Color(STUDIO_COLOR_RED)
+        )
     )
     embed = discord.Embed(
-        title="🩺 Báo cáo Chẩn đoán Kết nối API Thời gian thực (/check-apis)",
+        title="🩺 Chẩn đoán Kết nối API Thời gian thực (/check-apis)",
         description=f"Kết quả kiểm tra trực tiếp: **`{passed}/{total}` dịch vụ hoạt động tốt**.",
         color=color,
+        timestamp=datetime.now(timezone.utc),
     )
 
     for service_name, info in results.items():
@@ -654,7 +748,7 @@ def format_diagnostics_report_embed(
         )
 
     embed.set_footer(
-        text="YouTube Video Automation Agent (Mobile-Lite v1.1) • Transparent Diagnostics"
+        text=f"{STUDIO_FOOTER_TEXT} • Transparent Diagnostics v1.2"
     )
     return embed
 

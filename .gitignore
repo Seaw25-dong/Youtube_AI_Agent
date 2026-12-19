@@ -8,7 +8,7 @@
 venv/
 ENV/
 
-# Local SQLite databases & OAuth credentials
+# Local SQLite databases, layout state & OAuth credentials
 data/*
 !data/.gitkeep
 
@@ -21,13 +21,16 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Media scratch & logs
+# Media scratch, runtime charts & logs
 tmp/
+work/
 *.mp3
 *.mp4
 *.wav
 *.webm
 *.m4a
+*.srt
+*.ass
 *.log
 
 # OS metadata

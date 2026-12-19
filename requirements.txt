@@ -24,3 +24,4 @@ google-auth-httplib2
 google-genai
 openai
 edge-tts
+Pillow

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unified single-process entry point for YouTube Video Automation Agent (Mobile-Lite v1.1).
+"""Unified single-process entry point for YouTube Video Automation Agent (Mobile-Lite v1.2).
 
 Launches:
   - SQLite databases (data/agent.db + data/checkpoints.db)
+  - Local 127.0.0.1 HTTP Range MP4 preview server (src/preview_server.py on port 8081)
   - Background APScheduler AsyncIOScheduler (scheduled post verification, channel sync, tmp cleanup)
   - Discord Bot control interface (discord.py v2.x)
 """
@@ -15,6 +16,7 @@ import logging
 from src.bot import create_bot
 from src.config import get_settings
 from src.db import get_db
+from src.preview_server import LocalPreviewServer
 from src.scheduler import AgentBackgroundScheduler
 
 
@@ -51,15 +53,24 @@ async def main() -> int:
         )
         return 1
 
+    preview_server = LocalPreviewServer(
+        host="127.0.0.1",
+        port=settings.local_preview_port,
+        settings=settings,
+        db=db,
+    )
     scheduler = AgentBackgroundScheduler(settings=settings, db=db)
     bot = create_bot(settings=settings, db=db, scheduler=scheduler)
 
+    await preview_server.start()
     scheduler.start()
     try:
         async with bot:
             await bot.start(token)
     finally:
+        bot.autopilot.shutdown()
         scheduler.shutdown()
+        await preview_server.stop()
     return 0
 
 

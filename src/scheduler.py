@@ -13,7 +13,7 @@ import shutil
 import time
 from collections import defaultdict
 from datetime import timezone
-from typing import Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -38,6 +38,26 @@ class AgentBackgroundScheduler:
         self.db = db or get_db()
         self._scheduler = AsyncIOScheduler(timezone=timezone.utc)
         self._started = False
+        self._on_publication_verified: Optional[
+            Callable[[dict[str, Any]], Awaitable[None]]
+        ] = None
+        self._on_channel_synced: Optional[
+            Callable[[dict[str, Any]], Awaitable[None]]
+        ] = None
+
+    def set_studio_callbacks(
+        self,
+        *,
+        on_publication_verified: Optional[
+            Callable[[dict[str, Any]], Awaitable[None]]
+        ] = None,
+        on_channel_synced: Optional[
+            Callable[[dict[str, Any]], Awaitable[None]]
+        ] = None,
+    ) -> None:
+        """Attach optional Discord Studio channel notification callbacks."""
+        self._on_publication_verified = on_publication_verified
+        self._on_channel_synced = on_channel_synced
 
     @property
     def is_running(self) -> bool:
@@ -133,6 +153,21 @@ class AgentBackgroundScheduler:
                             vid_id,
                             it["job_id"],
                         )
+                        if self._on_publication_verified is not None:
+                            try:
+                                await self._on_publication_verified(
+                                    {
+                                        "job_id": str(it["job_id"]),
+                                        "channel_id": channel_id,
+                                        "youtube_video_id": vid_id,
+                                        "publish_at": str(it["publish_at"]),
+                                        "views": int(live.get("views") or 0),
+                                    }
+                                )
+                            except Exception as cb_exc:
+                                logger.debug(
+                                    "Studio publication callback notice: %s", cb_exc
+                                )
         except Exception as exc:
             logger.warning("verify_due_publications background notice: %s", exc)
 
@@ -147,7 +182,12 @@ class AgentBackgroundScheduler:
                 yt = YouTubeClient(
                     channel_id=int(ch["id"]), settings=self.settings, db=self.db
                 )
-                await yt.full_channel_sync(max_results=20)
+                sync_res = await yt.full_channel_sync(max_results=20)
+                if self._on_channel_synced is not None:
+                    try:
+                        await self._on_channel_synced(sync_res)
+                    except Exception as cb_exc:
+                        logger.debug("Studio channel sync callback notice: %s", cb_exc)
         except Exception as exc:
             logger.warning("periodic_channel_sync background notice: %s", exc)
 

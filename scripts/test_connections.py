@@ -42,6 +42,7 @@ from src.integrations.llm_client import LLMClient
 from src.integrations.stock_client import StockClient
 from src.integrations.tts_client import TTSClient
 from src.integrations.youtube_client import YouTubeClient
+from src.preview_server import LocalPreviewServer  # noqa: F401
 from src.scheduler import AgentBackgroundScheduler  # noqa: F401
 from src.security import TokenCipher, generate_master_key
 from src.slot_calculator import calculate_next_slots, validate_slot_gap  # noqa: F401
@@ -159,7 +160,7 @@ async def check_llm(settings: Settings) -> CheckResult:
 async def check_gemini_image(settings: Settings) -> CheckResult:
     client = ImageClient(settings=settings)
     res = await client.health_check()
-    return CheckResult("Gemini Image Model", bool(res["ok"]), str(res["detail"]))
+    return CheckResult("AI Image Pipeline", bool(res["ok"]), str(res["detail"]))
 
 
 async def check_edge_tts(settings: Settings) -> list[CheckResult]:
@@ -186,6 +187,48 @@ async def check_pexels(settings: Settings) -> CheckResult:
     res = await client.health_check()
     label = f"Stock API ({client.provider.upper()})"
     return CheckResult(label, bool(res["ok"]), str(res["detail"]))
+
+
+async def check_local_preview_server(settings: Settings, db: Database) -> CheckResult:
+    health_url = f"http://127.0.0.1:{settings.local_preview_port}/health"
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(health_url)
+            if resp.status_code == 200 and resp.json().get("status") == "ok":
+                return CheckResult(
+                    "Local Preview (:8081)",
+                    True,
+                    f"Live {health_url} responded HTTP 200 (HTTP Range server active)",
+                )
+    except Exception:
+        pass
+
+    # If run.py daemon is not running yet, boot an ephemeral LocalPreviewServer on LOCAL_PREVIEW_PORT to verify binding & /health
+    temp_server = LocalPreviewServer(
+        host="127.0.0.1",
+        port=settings.local_preview_port,
+        settings=settings,
+        db=db,
+    )
+    try:
+        await temp_server.start()
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(health_url)
+            if resp.status_code == 200 and resp.json().get("status") == "ok":
+                return CheckResult(
+                    "Local Preview (:8081)",
+                    True,
+                    f"Verified {health_url} bind & HTTP 200 OK (starts automatically with run.py)",
+                )
+            return CheckResult(
+                "Local Preview (:8081)",
+                False,
+                f"Unexpected HTTP {resp.status_code}: {resp.text[:80]}",
+            )
+    except Exception as exc:
+        return CheckResult("Local Preview (:8081)", False, str(exc))
+    finally:
+        await temp_server.stop()
 
 
 async def check_google_oauth(settings: Settings, db: Database) -> CheckResult:
@@ -249,7 +292,7 @@ def print_summary_table(results: list[CheckResult]) -> None:
     detail_width = max(len("Details"), *(len(d) for _, _, d in formatted))
     sep = f"+-{'-' * name_width}-+-{'-' * status_width}-+-{'-' * detail_width}-+"
 
-    print("\nYouTube Video Automation Agent (Mobile-Lite v1.1) - Connection Summary")
+    print("\nYouTube Video Automation Agent (Mobile-Lite v1.2) - Connection Summary")
     print(sep)
     print(
         f"| {'Component'.ljust(name_width)} | {'Status'.ljust(status_width)} | {'Details'.ljust(detail_width)} |"
@@ -280,6 +323,7 @@ async def run_all_checks() -> list[CheckResult]:
         image_res,
         tts_list,
         pexels_res,
+        preview_res,
         google_res,
     ) = await asyncio.gather(
         check_ffmpeg(),
@@ -288,6 +332,7 @@ async def run_all_checks() -> list[CheckResult]:
         check_gemini_image(settings),
         check_edge_tts(settings),
         check_pexels(settings),
+        check_local_preview_server(settings, db),
         check_google_oauth(settings, db),
     )
 
@@ -299,6 +344,7 @@ async def run_all_checks() -> list[CheckResult]:
         image_res,
         *tts_list,
         pexels_res,
+        preview_res,
         google_res,
     ]
 

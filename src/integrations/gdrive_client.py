@@ -232,6 +232,7 @@ class GDriveClient:
         artifact_specs = [
             ("video", "video.mp4", "video/mp4"),
             ("thumbnail", "thumbnail.jpg", "image/jpeg"),
+            ("contact_sheet", "contact_sheet.jpg", "image/jpeg"),
             ("subtitles", "subtitles.srt", "application/x-subrip"),
             ("storyboard", "storyboard.json", "application/json"),
         ]
