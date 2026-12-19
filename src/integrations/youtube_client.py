@@ -131,6 +131,21 @@ class YouTubeClient:
         self.settings = settings or get_settings()
         self.db = db or get_db()
 
+    def get_channel_id(self) -> Optional[int]:
+        """Return configured or cached SQLite `channels.id` if available."""
+        return self._channel_id
+
+    @property
+    def channel_id(self) -> Optional[int]:
+        """Safe public accessor for `self._channel_id` (falling back to `get_channel_id()`)."""
+        if self._channel_id is not None:
+            return self._channel_id
+        return self.get_channel_id()
+
+    @channel_id.setter
+    def channel_id(self, value: Optional[int]) -> None:
+        self._channel_id = value
+
     async def _resolve_credentials(self) -> tuple[Credentials, Optional[int]]:
         """Resolve Google OAuth 2.0 credentials from memory or SQLite."""
         if self._credentials is not None:
@@ -147,6 +162,7 @@ class YouTubeClient:
                     "No active YouTube channels linked in SQLite. Use Discord /channel-add first."
                 )
             target_id = int(channels[0]["id"])
+            self._channel_id = target_id
 
         creds = await oauth_mgr.load_channel_credentials(target_id)
         return creds, target_id
@@ -654,12 +670,22 @@ class YouTubeClient:
         job_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Resumable upload of an APPROVED video as private + publishAt + custom thumbnail (+ optional LONG_FORM CC)."""
+        eff_channel_id = self._channel_id
+        if eff_channel_id is None:
+            try:
+                active_chs = await self.db.list_channels(active_only=True)
+                if active_chs:
+                    eff_channel_id = int(active_chs[0]["id"])
+                    self._channel_id = eff_channel_id
+            except Exception:
+                eff_channel_id = None
+
         # Final Pre-Upload YPP & Demonetization Policy Check before calling YouTube videos().insert()
         guard_verdict = await audit_and_sanitize_draft(
             {"title": title, "description": description, "scenes": []},
             job_id=job_id or "pre_upload",
             stage="pre_upload",
-            channel_id=self.channel_id,
+            channel_id=eff_channel_id,
             settings=self.settings,
             db=self.db,
             use_llm=False,

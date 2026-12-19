@@ -2563,10 +2563,13 @@ class Database:
         """Collect recent `limit` video titles & opening hooks across `youtube_videos` and `video_jobs`."""
         items: list[dict[str, str]] = []
         seen_titles: set[str] = set()
+        clean_cid: Optional[int] = None
+        if channel_id is not None and str(channel_id).strip().isdigit():
+            clean_cid = int(str(channel_id).strip())
         async with self.connect() as conn:
-            if channel_id is not None:
+            if clean_cid is not None:
                 yt_sql = "SELECT title FROM youtube_videos WHERE channel_id = ? ORDER BY COALESCE(published_at, synced_at) DESC LIMIT ?"
-                yt_params: tuple[Any, ...] = (int(channel_id), int(limit))
+                yt_params: tuple[Any, ...] = (clean_cid, int(limit))
             else:
                 yt_sql = "SELECT title FROM youtube_videos ORDER BY COALESCE(published_at, synced_at) DESC LIMIT ?"
                 yt_params = (int(limit),)

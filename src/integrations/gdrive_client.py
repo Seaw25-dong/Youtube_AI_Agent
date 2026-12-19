@@ -45,6 +45,15 @@ class GDriveClient:
         self.settings = settings or get_settings()
         self.db = db or get_db()
 
+    @property
+    def channel_id(self) -> Optional[int]:
+        """Safe public accessor for `self._channel_id`."""
+        return self._channel_id
+
+    @channel_id.setter
+    def channel_id(self, value: Optional[int]) -> None:
+        self._channel_id = value
+
     async def _resolve_credentials(self) -> tuple[Credentials, Optional[int]]:
         """Load Google OAuth 2.0 credentials from memory or SQLite."""
         if self._credentials is not None:
@@ -61,6 +70,7 @@ class GDriveClient:
                     "No active Google/YouTube channels linked in SQLite. Use /channel-add first."
                 )
             target_id = int(channels[0]["id"])
+            self._channel_id = target_id
 
         creds = await oauth_mgr.load_channel_credentials(target_id)
         return creds, target_id

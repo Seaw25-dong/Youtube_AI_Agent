@@ -276,9 +276,10 @@ class ChannelWatchlistManager:
             from src.integrations.youtube_client import YouTubeClient
 
             yt = YouTubeClient(settings=self.settings, db=self.db)
-            svc = await asyncio.to_thread(yt._build_youtube_service)
+            creds, _ = await yt._resolve_credentials()
 
             def _query() -> dict[str, Any]:
+                svc = yt._build_service(creds)
                 return (
                     svc.channels()
                     .list(part="snippet", forHandle=clean_handle.lstrip("@"))
