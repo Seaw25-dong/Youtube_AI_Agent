@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional, Union
 from zoneinfo import ZoneInfo
@@ -30,7 +30,7 @@ from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-DAILY_QUOTA_GUARD_LIMIT = 9600
+DAILY_QUOTA_GUARD_LIMIT = 9500
 YOUTUBE_HARD_QUOTA_LIMIT = 10000
 
 REQUIRED_TABLES: tuple[str, ...] = (
@@ -306,12 +306,21 @@ def today_utc_date() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def _resolve_youtube_quota_zone(tz_name: Optional[str] = None) -> ZoneInfo:
+# Safe stdlib UTC-8 fallback if Termux lacks system `tzdata` package
+_PST_FALLBACK_TZ = timezone(timedelta(hours=-8), name="PST")
+
+
+def _resolve_youtube_quota_zone(tz_name: Optional[str] = None) -> tzinfo:
+    """Resolve `America/Los_Angeles` ZoneInfo with zero-crash UTC-8 fallback when `tzdata` is absent."""
     raw = (tz_name or get_settings().youtube_quota_timezone or "America/Los_Angeles").strip()
-    try:
-        return ZoneInfo(raw)
-    except Exception:
-        return ZoneInfo("America/Los_Angeles")
+    for candidate in (raw, "America/Los_Angeles", "US/Pacific"):
+        if not candidate:
+            continue
+        try:
+            return ZoneInfo(candidate)
+        except Exception:
+            continue
+    return _PST_FALLBACK_TZ
 
 
 def today_youtube_quota_date(tz_name: Optional[str] = None) -> str:

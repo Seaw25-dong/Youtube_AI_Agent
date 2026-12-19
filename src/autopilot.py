@@ -1461,7 +1461,7 @@ class AutopilotEngine:
                 self.tracker.set_non_running_state(
                     "IDLE" if st["enabled"] else "OFF",
                     detail=(
-                        f"Tạm chờ qua ngày UTC mới: hạn mức YouTube còn `{quota['remaining_guard']:,}` units "
+                        f"Tạm chờ kỳ reset PT (Los Angeles) mới: hạn mức YouTube còn `{quota['remaining_guard']:,}` units "
                         "(cần >= 1,800 units cho 1 video)."
                     ),
                     next_tick_iso=self._next_tick_iso(),

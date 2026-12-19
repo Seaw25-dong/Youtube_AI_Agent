@@ -2799,7 +2799,7 @@ CHANNEL_COMMAND_MAP: dict[str, dict[str, Any]] = {
         "channel_name": "🩺│trang-thai-api",
         "purpose_vi": "Giám sát sức khỏe kết nối API, hạn mức YouTube Quota hằng ngày và cảnh báo Autopilot.",
         "allowed_commands": [
-            ("quota-status", "Kiểm tra hạn mức YouTube Data API v3 đã dùng trong ngày (Quota Guard 9,000u)"),
+            ("quota-status", "Kiểm tra hạn mức YouTube Data API v3 đã dùng theo kỳ PT (Quota Guard 9,500u)"),
             ("check-apis", "Chẩn đoán trực tiếp toàn bộ kết nối API (SQLite, Gemini, Image AI, TTS, Drive, YT)"),
             ("ping", "Kiểm tra độ trễ Discord Bot, SQLite và cấu hình hệ thống"),
             ("autopilot-progress", "Xem trực tiếp tiến độ 7 giai đoạn & cảnh đang xử lý của Autopilot"),
@@ -5073,7 +5073,7 @@ class YTAgentBot(commands.Bot):
         )
         reset_unix = int(q.get("next_reset_unix") or 0)
         embed = discord.Embed(
-            title=f"🛡️ YouTube API Quota Guard (Kỳ PT: {q['date']})",
+            title=f"🛡️ YouTube API Quota Guard ({q['date']} PT (Los Angeles))",
             description=f"`[{bar}] {pct:.1f}%`",
             color=color,
             timestamp=datetime.now(timezone.utc),
@@ -6773,7 +6773,7 @@ class YTAgentBot(commands.Bot):
         # 6. /quota-status
         @self.tree.command(
             name="quota-status",
-            description="Kiểm tra hạn mức YouTube Data API v3 sử dụng trong ngày (Quota Guard 9,000 units).",
+            description="Kiểm tra hạn mức YouTube Data API v3 sử dụng theo kỳ PT Los Angeles (Quota Guard 9,500 units).",
         )
         async def quota_status_cmd(interaction: discord.Interaction) -> None:
             if not await self.enforce_channel_scope(interaction, "quota-status"):

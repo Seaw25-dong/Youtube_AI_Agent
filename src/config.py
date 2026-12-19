@@ -516,10 +516,10 @@ class Settings(BaseSettings):
         description="Prioritize planned episodes from active autopilot-enabled Series before standalone topics",
     )
     daily_quota_guard_limit: int = Field(
-        default=9600,
+        default=9500,
         ge=1000,
         le=10000,
-        description="Daily YouTube Data API v3 Quota Guard ceiling (default 9,600 / 10,000 units)",
+        description="Daily YouTube Data API v3 Quota Guard ceiling (default 9,500 / 10,000 units)",
     )
     youtube_quota_timezone: str = Field(
         default="America/Los_Angeles",
